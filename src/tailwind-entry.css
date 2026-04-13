@@ -1,0 +1,55 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  @font-face {
+    font-family: Haffer;
+    font-weight: 100;
+    src: url("./fonts/HafferThin.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: Haffer;
+    font-weight: 300;
+    src: url("./fonts/HafferLight.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: Haffer;
+    font-weight: 430;
+    src: url("./fonts/HafferRegular.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: Haffer;
+    font-weight: 570;
+    src: url("./fonts/HafferMedium.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: Haffer;
+    font-weight: 670;
+    src: url("./fonts/HafferSemiBold.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: Haffer;
+    font-weight: 790;
+    src: url("./fonts/HafferBold.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: Haffer;
+    font-weight: 900;
+    src: url("./fonts/HafferHeavy.woff2") format("woff2");
+  }
+  @font-face {
+    font-family: Haffer;
+    font-weight: 1000;
+    src: url("./fonts/HafferBlack.woff2") format("woff2");
+  }
+}
+
+.gf-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.gf-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
