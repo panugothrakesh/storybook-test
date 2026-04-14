@@ -24,10 +24,23 @@ export const AssetValue: React.FC<AssetValueProps> = ({
       >
         {value}
       </span>
-      {icons && (
-        <div className="gf-flex gf-items-center gf-gap-0">
+      {icons && icons.length > 0 && (
+        <div
+          className={cn(
+            "gf-relative gf-flex-shrink-0",
+            variant === "secondary" && "gf-opacity-70"
+          )}
+          style={{
+            width: `${20 + (icons.length - 1) * 18}px`,
+            height: "20px",
+          }}
+        >
           {icons.map((icon, i) => (
-            <div key={i} className="gf-w-5 gf-h-5 gf-flex-shrink-0">
+            <div
+              key={i}
+              className="gf-absolute gf-top-0 gf-w-5 gf-h-5"
+              style={{ left: `${i * 18}px` }}
+            >
               {icon}
             </div>
           ))}
