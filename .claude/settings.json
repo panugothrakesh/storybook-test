@@ -2,7 +2,9 @@
   "permissions": {
     "allow": [
       "Bash(lsof -ti:6006)",
-      "Bash(xargs kill:*)"
+      "Bash(xargs kill:*)",
+      "Bash(lsof -ti:6007)",
+      "Bash(pkill -f \"claude -p /sync\")"
     ]
   }
 }
