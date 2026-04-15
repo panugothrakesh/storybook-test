@@ -4,7 +4,14 @@
       "Bash(lsof -ti:6006)",
       "Bash(xargs kill:*)",
       "Bash(lsof -ti:6007)",
-      "Bash(pkill -f \"claude -p /sync\")"
+      "Bash(pkill -f \"claude -p /sync\")",
+      "Bash(curl -sS -o /tmp/pp.html -w \"status=%{http_code} size=%{size_download}\\\\n\" https://paper-preview.dealpulley.com/)",
+      "Read(//tmp/**)",
+      "Bash(curl -sS -w \"health_status=%{http_code}\\\\n\" https://paper-preview.dealpulley.com/api/health)",
+      "Bash(curl -sS -w \"sync_api_status=%{http_code}\\\\n\" https://paper-preview.dealpulley.com/sync-api/api/health)",
+      "Bash(curl -sS -o /tmp/pp.html -w \"status=%{http_code} size=%{size_download} ct=%{content_type}\\\\n\" https://paper-preview.dealpulley.com/)",
+      "Read(//private/tmp/**)",
+      "Bash(curl -sS -I https://paper-preview.dealpulley.com/)"
     ]
   }
 }

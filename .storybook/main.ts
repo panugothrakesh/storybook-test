@@ -13,8 +13,21 @@ const config: StorybookConfig = {
     name: "@storybook/react-vite",
     options: {},
   },
+  core: {
+    allowedHosts: true,
+  },
   docs: {
     autodocs: "tag",
+  },
+  async viteFinal(config) {
+    config.server = {
+      ...(config.server ?? {}),
+      host: true,
+      // Allow the hosted preview domain + any subdomain of dealpulley.com.
+      // Add more entries here if you expose the dev server on another hostname.
+      allowedHosts: true,
+    };
+    return config;
   },
 };
 export default config;
