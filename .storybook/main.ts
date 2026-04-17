@@ -8,6 +8,7 @@ const config: StorybookConfig = {
     "@chromatic-com/storybook",
     "@storybook/addon-interactions",
     "./sync-addon",
+    "./adhoc-addon",
   ],
   framework: {
     name: "@storybook/react-vite",

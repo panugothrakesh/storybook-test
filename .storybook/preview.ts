@@ -1,7 +1,9 @@
 import type { Preview } from "@storybook/react";
 import "../src/tailwind-entry.css";
+import { withAdhocBanner } from "./decorators/AdhocBanner";
 
 const preview: Preview = {
+  decorators: [withAdhocBanner],
   parameters: {
     backgrounds: {
       default: "blue",

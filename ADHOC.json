@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "component": "Button",
+      "variantSig": "disabled=true,size=sm,variant=secondary",
+      "variantArgs": {
+        "disabled": "true",
+        "size": "sm",
+        "variant": "secondary"
+      },
+      "status": "VERIFIED",
+      "description": "",
+      "flaggedAt": "2026-04-17T06:13:08.480Z",
+      "flaggedBy": "user",
+      "history": [
+        {
+          "at": "2026-04-17T06:13:08.480Z",
+          "action": "flag",
+          "by": "user",
+          "note": ""
+        },
+        {
+          "at": "2026-04-17T06:13:12.468Z",
+          "action": "approve",
+          "by": "user"
+        }
+      ]
+    },
+    {
+      "component": "Button",
+      "variantSig": "disabled=false,size=sm,variant=tertiary",
+      "variantArgs": {
+        "disabled": "false",
+        "size": "sm",
+        "variant": "tertiary"
+      },
+      "status": "VERIFIED",
+      "description": "",
+      "flaggedAt": "2026-04-17T06:30:18.476Z",
+      "flaggedBy": "user",
+      "history": [
+        {
+          "at": "2026-04-17T06:30:18.476Z",
+          "action": "request-change",
+          "by": "user",
+          "note": "Nntgg"
+        },
+        {
+          "at": "2026-04-17T06:30:21.108Z",
+          "action": "approve",
+          "by": "user"
+        }
+      ]
+    },
+    {
+      "component": "Button",
+      "variantSig": "disabled=true,size=lg,variant=primary",
+      "variantArgs": {
+        "disabled": "true",
+        "size": "lg",
+        "variant": "primary"
+      },
+      "status": "CHANGE_REQUESTED",
+      "description": "asdas",
+      "flaggedAt": "2026-04-17T06:30:56.241Z",
+      "flaggedBy": "user",
+      "history": [
+        {
+          "at": "2026-04-17T06:30:56.241Z",
+          "action": "request-change",
+          "by": "user",
+          "note": "asdas"
+        }
+      ]
+    },
+    {
+      "component": "OpacityContainer",
+      "variantSig": "opacity=30",
+      "variantArgs": {
+        "opacity": "30"
+      },
+      "status": "CHANGE_REQUESTED",
+      "description": "change",
+      "flaggedAt": "2026-04-17T06:31:29.790Z",
+      "flaggedBy": "user",
+      "history": [
+        {
+          "at": "2026-04-17T06:31:29.790Z",
+          "action": "request-change",
+          "by": "user",
+          "note": "change"
+        }
+      ]
+    }
+  ]
+}

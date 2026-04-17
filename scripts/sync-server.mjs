@@ -4,6 +4,16 @@ import { createServer } from "node:http";
 import { readFileSync, writeFileSync, existsSync, appendFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
+import {
+  readRegistry,
+  writeRegistry,
+  upsertEntry,
+  findEntry,
+  listComponents,
+  snapshotAllVariants,
+  diffNewVariants,
+  parseSignature,
+} from "./adhoc-lib.mjs";
 
 const PORT = Number(process.env.SYNC_PORT || 6007);
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -80,6 +90,7 @@ function runSync() {
   if (!existsSync(PROMPT_PATH)) { log("prompt missing"); return { ok: false, reason: "sync-prompt.md missing" }; }
   const prompt = readFileSync(PROMPT_PATH, "utf8");
   const prevHead = gitSnapshot();
+  const variantSnapshot = snapshotAllVariants(REPO_ROOT);
 
   state.running = true;
   state.startedAt = Date.now();
@@ -170,6 +181,40 @@ function runSync() {
       broadcast({ type: "stdout", line: `⚠ history write failed: ${e.message}` });
     }
 
+    try {
+      const after = snapshotAllVariants(REPO_ROOT);
+      const added = diffNewVariants(variantSnapshot, after);
+      if (added.length) {
+        const reg = readRegistry(REPO_ROOT);
+        const now = new Date().toISOString();
+        for (const a of added) {
+          const existing = findEntry(reg, a.component, a.variantSig);
+          if (existing && existing.status === "VERIFIED") continue;
+          upsertEntry(reg, {
+            component: a.component,
+            variantSig: a.variantSig,
+            variantArgs: parseSignature(a.variantSig),
+            status: "UNVERIFIED",
+            description: "",
+            flaggedAt: existing?.flaggedAt || now,
+            flaggedBy: "sync",
+            history: [
+              ...(existing?.history || []),
+              { at: now, action: "flag", by: "sync", note: "new variant from paper sync" },
+            ],
+          });
+        }
+        writeRegistry(REPO_ROOT, reg);
+        broadcast({
+          type: "stdout",
+          line: `▶ auto-flagged ${added.length} new variant${added.length === 1 ? "" : "s"} as UNVERIFIED`,
+        });
+      }
+    } catch (e) {
+      log("auto-flag failed:", e.message);
+      broadcast({ type: "stdout", line: `⚠ auto-flag failed: ${e.message}` });
+    }
+
     broadcast({ type: "done", exitCode: code, at: state.finishedAt, changedFiles: changes.files });
   });
 
@@ -228,9 +273,235 @@ const server = createServer((req, res) => {
     return res.end(body);
   }
 
+  // ---------- ADHOC pipeline endpoints ----------
+
+  if (req.url === "/api/adhoc/components") {
+    res.writeHead(200, { "content-type": "application/json", ...corsHeaders });
+    return res.end(JSON.stringify({ components: listComponents(REPO_ROOT) }));
+  }
+
+  if (req.url === "/api/adhoc/entries") {
+    const reg = readRegistry(REPO_ROOT);
+    res.writeHead(200, { "content-type": "application/json", ...corsHeaders });
+    return res.end(JSON.stringify({ entries: reg.entries }));
+  }
+
+  if (req.url === "/api/adhoc/git-status") {
+    res.writeHead(200, { "content-type": "application/json", ...corsHeaders });
+    return res.end(JSON.stringify(gitStatusSummary()));
+  }
+
+  if (req.method === "POST" && req.url === "/api/adhoc/flag") {
+    return readJson(req, res, (body) => {
+      const { component, variantSig, description } = body || {};
+      if (!component || !variantSig) {
+        return sendJson(res, 400, { ok: false, error: "component and variantSig required" });
+      }
+      const reg = readRegistry(REPO_ROOT);
+      const existing = findEntry(reg, component, variantSig);
+      if (existing && existing.status === "VERIFIED") {
+        return sendJson(res, 409, { ok: false, error: "variant is verified; unflag first" });
+      }
+      const now = new Date().toISOString();
+      const entry = {
+        component,
+        variantSig,
+        variantArgs: parseSignature(variantSig),
+        status: description ? "CHANGE_REQUESTED" : "UNVERIFIED",
+        description: description || "",
+        flaggedAt: existing?.flaggedAt || now,
+        flaggedBy: "user",
+        history: [
+          ...(existing?.history || []),
+          { at: now, action: description ? "request-change" : "flag", by: "user", note: description || "" },
+        ],
+      };
+      upsertEntry(reg, entry);
+      writeRegistry(REPO_ROOT, reg);
+      sendJson(res, 200, { ok: true, entry });
+    });
+  }
+
+  if (req.method === "POST" && req.url === "/api/adhoc/approve") {
+    return readJson(req, res, (body) => {
+      const { component, variantSig } = body || {};
+      const reg = readRegistry(REPO_ROOT);
+      const e = findEntry(reg, component, variantSig);
+      if (!e) return sendJson(res, 404, { ok: false, error: "entry not found" });
+      e.status = "VERIFIED";
+      e.description = "";
+      e.history.push({ at: new Date().toISOString(), action: "approve", by: "user" });
+      writeRegistry(REPO_ROOT, reg);
+      sendJson(res, 200, { ok: true, entry: e });
+    });
+  }
+
+  if (req.method === "POST" && req.url === "/api/adhoc/ignore") {
+    return readJson(req, res, (body) => {
+      const { component, variantSig } = body || {};
+      const reg = readRegistry(REPO_ROOT);
+      const e = findEntry(reg, component, variantSig);
+      if (!e) return sendJson(res, 404, { ok: false, error: "entry not found" });
+      e.status = "IGNORED";
+      e.history.push({ at: new Date().toISOString(), action: "ignore", by: "user" });
+      writeRegistry(REPO_ROOT, reg);
+      sendJson(res, 200, { ok: true, entry: e });
+    });
+  }
+
+  if (req.method === "POST" && req.url === "/api/adhoc/request-change") {
+    return readJson(req, res, (body) => {
+      const { component, variantSig, description } = body || {};
+      if (!component || !variantSig || !description) {
+        return sendJson(res, 400, { ok: false, error: "component, variantSig, description required" });
+      }
+      const reg = readRegistry(REPO_ROOT);
+      const existing = findEntry(reg, component, variantSig);
+      const now = new Date().toISOString();
+      const entry = {
+        component,
+        variantSig,
+        variantArgs: parseSignature(variantSig),
+        status: "CHANGE_REQUESTED",
+        description,
+        flaggedAt: existing?.flaggedAt || now,
+        flaggedBy: existing?.flaggedBy || "user",
+        history: [
+          ...(existing?.history || []),
+          { at: now, action: "request-change", by: "user", note: description },
+        ],
+      };
+      upsertEntry(reg, entry);
+      writeRegistry(REPO_ROOT, reg);
+      runChangeRequest(entry);
+      sendJson(res, 202, { ok: true, entry, queued: true });
+    });
+  }
+
+  if (req.method === "POST" && req.url === "/api/adhoc/commit") {
+    return readJson(req, res, (body) => {
+      const message = (body && body.message && String(body.message).trim()) || "";
+      const paths = Array.isArray(body?.paths) ? body.paths : null;
+      if (!message) return sendJson(res, 400, { ok: false, error: "commit message required" });
+      try {
+        if (paths && paths.length) {
+          execFileSync("git", ["add", "--", ...paths], { cwd: REPO_ROOT });
+        } else {
+          execFileSync("git", ["add", "-A"], { cwd: REPO_ROOT });
+        }
+        const staged = execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: REPO_ROOT })
+          .toString()
+          .trim();
+        if (!staged) return sendJson(res, 400, { ok: false, error: "nothing to commit" });
+        execFileSync("git", ["commit", "-m", message], { cwd: REPO_ROOT });
+        const sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: REPO_ROOT })
+          .toString()
+          .trim();
+        sendJson(res, 200, { ok: true, sha, files: staged.split("\n") });
+      } catch (e) {
+        const stderr = e.stderr ? e.stderr.toString() : "";
+        sendJson(res, 500, { ok: false, error: (stderr || e.message).slice(0, 2000) });
+      }
+    });
+  }
+
   res.writeHead(404, corsHeaders);
   res.end("not found");
 });
+
+// ---------- ADHOC helpers ----------
+
+function sendJson(res, code, body) {
+  res.writeHead(code, { "content-type": "application/json", ...corsHeaders });
+  res.end(JSON.stringify(body));
+}
+
+function readJson(req, res, cb) {
+  let chunks = "";
+  req.setEncoding("utf8");
+  req.on("data", (c) => {
+    chunks += c;
+    if (chunks.length > 64 * 1024) req.destroy();
+  });
+  req.on("end", () => {
+    try {
+      cb(chunks ? JSON.parse(chunks) : {});
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: `invalid JSON: ${e.message}` });
+    }
+  });
+}
+
+function runChangeRequest(entry) {
+  const prompt = buildChangeRequestPrompt(entry);
+  try {
+    const child = spawn("claude", ["-p", prompt, "--dangerously-skip-permissions"], {
+      cwd: REPO_ROOT,
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    child.stdout.on("data", (c) => {
+      out += c;
+      broadcast({ type: "stdout", line: `[adhoc ${entry.component}/${entry.variantSig}] ${String(c).trim()}` });
+    });
+    child.stderr.on("data", (c) => {
+      broadcast({ type: "stderr", line: `[adhoc ${entry.component}/${entry.variantSig}] ${String(c).trim()}` });
+    });
+    child.on("close", (code) => {
+      const reg = readRegistry(REPO_ROOT);
+      const e = findEntry(reg, entry.component, entry.variantSig);
+      if (e) {
+        e.history.push({
+          at: new Date().toISOString(),
+          action: "change-request-run",
+          by: "claude",
+          note: `exit ${code}`,
+        });
+        writeRegistry(REPO_ROOT, reg);
+      }
+      broadcast({
+        type: "stdout",
+        line: `[adhoc ${entry.component}/${entry.variantSig}] claude exited ${code}`,
+      });
+    });
+  } catch (e) {
+    broadcast({ type: "error", message: `change-request spawn failed: ${e.message}` });
+  }
+}
+
+function buildChangeRequestPrompt(entry) {
+  return [
+    `You are processing an ADHOC change request from the Storybook triage panel.`,
+    ``,
+    `Component: ${entry.component}`,
+    `Variant:   ${entry.variantSig}`,
+    `Args:      ${JSON.stringify(entry.variantArgs)}`,
+    `Request:   ${entry.description}`,
+    ``,
+    `Apply the request to:`,
+    `  1. The React component in src/components/ (update CVA config or story args as needed to realise this variant).`,
+    `  2. The matching Paper artboard via the Paper MCP (load the Storybook page, locate this component, update the relevant node).`,
+    ``,
+    `Do not touch unrelated variants or components. After both edits succeed, stop.`,
+    `The ADHOC.json entry will be updated by the server when you exit — do not edit it yourself.`,
+  ].join("\n");
+}
+
+function gitStatusSummary() {
+  try {
+    const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: REPO_ROOT })
+      .toString()
+      .trim();
+    const porcelain = execFileSync("git", ["status", "--porcelain"], { cwd: REPO_ROOT })
+      .toString()
+      .trim();
+    const files = porcelain ? porcelain.split("\n").filter(Boolean).map((l) => l.slice(3)) : [];
+    return { branch, clean: files.length === 0, files };
+  } catch (e) {
+    return { branch: null, clean: true, files: [], error: e.message };
+  }
+}
 
 server.listen(PORT, () => {
   console.log(`[sync-server] listening on http://localhost:${PORT}`);

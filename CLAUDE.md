@@ -124,3 +124,20 @@ Sync automatically or when the user says "sync", "fetch", "update storybook", or
 
 ### CRITICAL: Always read computed styles for text nodes
 Never guess font sizes or line-heights from token names. Always call `get_computed_styles` on the actual text nodes inside each component to get exact `fontSize`, `lineHeight`, `fontWeight`, and `fontFamily`.
+
+## ADHOC Pipeline
+
+Per-variant triage queue. Every prop combination a story can produce is a "variant"; any non-`VERIFIED` variant is flagged for review.
+
+- `ADHOC.json` — source of truth (keyed on `component × variantSig`)
+- `ADHOC.md` — human-readable view, regenerated on every write
+- Panel: **ADHOC** tab in Storybook (tool button with live open count)
+
+Lifecycle:
+1. **Auto-flag on sync** — after every `yarn dev:sync` run, new variants appear in the triage inbox as `UNVERIFIED` with `flaggedBy: sync`.
+2. **Manual flag** — from the panel's "Manual flag" section, pick any `(component, variant)` combo.
+3. **Approve** → status flips to `VERIFIED` and persists forever.
+4. **Request change** — write a description; the server spawns Claude with the (component, variant, description) triple and Claude updates both the React source and the Paper artboard via MCP.
+5. **Ignore** — marks `IGNORED` (kept in registry but off the inbox).
+
+`VERIFIED` persists across syncs. Variants do not re-open when the file changes.
