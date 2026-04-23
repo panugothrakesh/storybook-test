@@ -52,11 +52,35 @@ Before writing, read the existing file. If your regenerated content is byte-iden
 
 If different, write the new file and report `updated: <Name>` plus the one-line reason (e.g. `updated: Button (min-width 120 → 160)`).
 
-## 6. Verify
+## 6. Emit the KEEP SET (the server does the pruning)
+
+**You do not delete anything.** The sync server prunes `src/components/` deterministically after you exit. Your job here is to emit the authoritative list of components that Paper's Storybook page implies.
+
+Naming model:
+- One artboard like **Atoms - Buttons** or **Molecules - Input Fields** maps to ONE component (`Button`, `InputField`).
+- The **Molecules - Misc** artboard (and any grouping artboard whose sections each have their own title + layout) maps to ONE component PER SECTION — PascalCase the heading (`Asset Select` → `AssetSelect`, `Chain Row` → `ChainRow`, `Tab Switch` → `TabSwitch`, `Stats` → `Stats`, `Asset Value / Chain` → `AssetValue`).
+- **Design Tokens - \*** artboards contribute NO components.
+
+Keep set = union of every PascalCase component name you Added / Updated / Unchanged in steps 4–5. For each, also emit the tier (`atoms` | `molecules` | `organisms`).
+
+Print this block verbatim, with valid JSON, immediately before the final summary. The server parses it and deletes anything in `src/components/` that isn't listed:
+
+```
+=== KEEP SET ===
+{ "components": [
+  { "name": "Button", "tier": "atoms" },
+  { "name": "InputField", "tier": "molecules" }
+] }
+=== END KEEP SET ===
+```
+
+If you could not determine the keep set with confidence (Paper unreachable, artboard failed to parse) → emit `{ "components": null }` so the server skips pruning. **Never emit an empty `[]` unless Paper truly has zero components** — that would delete everything.
+
+## 7. Verify
 
 Run `yarn tsc --noEmit`. Then `yarn lint`. If either fails, print the first error verbatim and stop — do not attempt cosmetic fixes.
 
-## 7. Final summary (required exact format)
+## 8. Final summary (required exact format)
 
 Print exactly this block at the very end, nothing after:
 
@@ -66,6 +90,8 @@ Added:     <comma-separated names or "none">
 Updated:   <comma-separated "Name (reason)" or "none">
 Unchanged: <comma-separated names or "none">
 Skipped:   <comma-separated "Name [ADHOC]" or "none">
+Pruned:    <comma-separated names or "none">
+Uncertain: <comma-separated names or "none">
 Checks:    tsc <✓|✗>  lint <✓|✗>
 === END SYNC SUMMARY ===
 ```

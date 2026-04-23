@@ -68,6 +68,17 @@ Inner=12px (`gf-rounded-corner-inner`), Outer=16px (`gf-rounded-corner-outer`), 
 #### Effects
 Background Blur 150: `gf-backdrop-blur-[150px]`, Background Blur 12: `gf-backdrop-blur-[12px]`
 
+## Sub-Claude authentication (required for sync)
+
+The sync server shells out to `claude -p ...` in a child process. That child needs its own authentication with Anthropic — the parent-Claude you chat with doesn't pass credentials down.
+
+**If sync exits with `Failed to authenticate. API Error: 401`:**
+1. In the terminal where you run `yarn sync:server` (or `yarn dev:sync`), run `claude login` (or paste a valid API key: `export ANTHROPIC_API_KEY=sk-ant-...`).
+2. Verify with `claude -p "ping"` — it should answer without 401.
+3. Restart the sync server and click Sync again.
+
+The panel surfaces this as an actionable error instead of a stack trace. Prune and lint are skipped on failed runs, so no state leaks from a half-broken sync.
+
 ## Paper → Storybook Sync Protocol
 
 This repo syncs components from the **Paper** design tool via MCP. The source of truth is the **"Storybook" page** in the **"Logical ink"** Paper file.
@@ -117,27 +128,101 @@ Sync automatically or when the user says "sync", "fetch", "update storybook", or
 10. Run `tsc --noEmit` to verify.
 
 ### Artboard conventions
-- Artboard name → Component name (e.g., "Buttons" → Button)
+- Artboard name → Component name (e.g., "Atoms - Buttons" → `Button`, "Molecules - Input Fields" → `InputField`).
+- A grouping artboard like "Molecules - Misc" maps to ONE component PER section heading inside (`Asset Select` → `AssetSelect`, `Chain Row` → `ChainRow`, etc.).
+- `Design Tokens - *` artboards produce NO components.
 - Rows = variants (Primary, Secondary, Tertiary, Disabled)
 - Columns = sizes (sm, md, lg)
 - Extra items in a row = states (Hover)
 
+### Pruning — Paper is the source of truth
+
+Every sync **deterministically** prunes `src/components/` to match Paper:
+
+1. Claude (headless) enumerates Paper's Storybook page and, before its final summary, prints a machine-readable block:
+   ```
+   === KEEP SET ===
+   { "components": [ { "name": "Button", "tier": "atoms" }, ... ] }
+   === END KEEP SET ===
+   ```
+2. [scripts/prune.mjs](scripts/prune.mjs) parses that block in the sync server after Claude exits, walks `src/components/{atoms,molecules,organisms}/`, and deletes every directory whose name is not in the keep set. `src/index.ts` is rewritten in sync to drop the removed `export *` lines.
+
+**Safety rules** (prune aborts without deleting if any fires):
+- KEEP SET block missing
+- `components: null` (Claude signalled Paper unreachable / parse failure)
+- Empty `[]` when disk has components (refuses to wipe everything)
+
+**On-demand prune**: `POST /api/sync/prune` spawns a lightweight Claude run that uses [.claude/prune-prompt.md](.claude/prune-prompt.md) — it *only* emits the KEEP SET (no code writes) so the server can prune without a full sync. The **"Prune only"** button in the Paper Sync panel hits this endpoint.
+
 ### CRITICAL: Always read computed styles for text nodes
 Never guess font sizes or line-heights from token names. Always call `get_computed_styles` on the actual text nodes inside each component to get exact `fontSize`, `lineHeight`, `fontWeight`, and `fontFamily`.
 
-## ADHOC Pipeline
+## ADHOC Pipeline (tag-based)
 
-Per-variant triage queue. Every prop combination a story can produce is a "variant"; any non-`VERIFIED` variant is flagged for review.
+Per-**story** triage queue. The source of truth is the story file itself — a story tagged `adhoc` is in the queue. There is no sidecar JSON registry.
 
-- `ADHOC.json` — source of truth (keyed on `component × variantSig`)
-- `ADHOC.md` — human-readable view, regenerated on every write
-- Panel: **ADHOC** tab in Storybook (tool button with live open count)
+```tsx
+export const Primary: Story = {
+  args: { variant: "primary", size: "md" },
+  tags: ["adhoc"],                                     // ← in the queue
+  parameters: { adhoc: { note: "fix 16px padding" } }, // ← optional change-request
+};
+```
 
-Lifecycle:
-1. **Auto-flag on sync** — after every `yarn dev:sync` run, new variants appear in the triage inbox as `UNVERIFIED` with `flaggedBy: sync`.
-2. **Manual flag** — from the panel's "Manual flag" section, pick any `(component, variant)` combo.
-3. **Approve** → status flips to `VERIFIED` and persists forever.
-4. **Request change** — write a description; the server spawns Claude with the (component, variant, description) triple and Claude updates both the React source and the Paper artboard via MCP.
-5. **Ignore** — marks `IGNORED` (kept in registry but off the inbox).
+Panel: **ADHOC** tab in Storybook (tool button shows live count of flagged stories).
 
-`VERIFIED` persists across syncs. Variants do not re-open when the file changes.
+### Lifecycle
+
+1. **Flag** — click "Flag as ADHOC" in the panel while viewing any story (optionally with a note), or hand-edit the story file to add `"adhoc"` to its `tags` array.
+2. **Push → Paper ADHOC page** — server spawns Claude with [adhoc-push-prompt.md](.claude/adhoc-push-prompt.md). For each flagged story, an artboard named `ADHOC / <Component> / <StoryExport>` is created/updated on Paper's **ADHOC page** (not the Storybook page).
+3. **Designer edits in Paper** — directly on the artboards under the ADHOC page.
+4. **Pull ← Paper ADHOC page** — server spawns Claude with [adhoc-pull-prompt.md](.claude/adhoc-pull-prompt.md). Reads the ADHOC page artboards, maps each back to its story, updates the story's `args` (and the component source if a structural change is required). The `adhoc` tag stays on until you approve.
+5. **Approve** — "Approve (unflag)" in the panel removes the `adhoc` tag + `parameters.adhoc` from the story file. Story leaves the queue.
+
+The Paper → Storybook sync (`/api/sync/start`, sync-prompt.md) is unchanged and ignores the ADHOC page entirely — it only processes the Storybook page.
+
+### Endpoints (exposed by `yarn sync:server` on :6007)
+
+```
+GET  /api/adhoc/stories              — all stories + their tags + notes
+POST /api/adhoc/flag    {storyId, note?}   — add "adhoc" tag to story
+POST /api/adhoc/unflag  {storyId}          — remove "adhoc" tag (approve)
+POST /api/adhoc/note    {storyId, note}    — update parameters.adhoc.note
+POST /api/adhoc/push    {storyIds?}        — push flagged stories → Paper ADHOC page
+POST /api/adhoc/pull    {storyIds?}        — pull Paper ADHOC artboards → stories
+GET  /api/adhoc/lint                       — report of semantic-lint violations by component
+POST /api/adhoc/lint/run                   — run linter + auto-flag/clear lint entries
+POST /api/adhoc/commit  {message, paths?}  — git add + commit
+```
+
+If `storyIds` is omitted from push/pull, every story currently tagged `adhoc` is processed.
+
+## Semantic post-check
+
+After every Paper → Storybook sync the server runs [semantic-lint.mjs](scripts/semantic-lint.mjs) against every component file. Any component that violates a rule has **all of its stories auto-flagged** with:
+
+```tsx
+parameters: { adhoc: { note: "<reason>", severity: "danger", source: "lint" } }
+```
+
+The panel renders these with a red **DANGER** badge and a purple **AUTO-LINT** marker, plus a "Why flagged" explainer that names the rule, the offending class, and the semantic token it should have used.
+
+A user-flagged story (source omitted, or `"user"`) is never overwritten by lint. When the violation is fixed in the component source, the next sync — or clicking **Run semantic lint** in the panel — automatically clears the auto-flag. Manual flags must be approved manually.
+
+### Rules (design-system scale)
+
+These rules check *values*, not code style — any off-scale pixel value trips them.
+
+| ID | Severity | What it catches | Scale |
+|-----|----------|----------------|-------|
+| `off-scale-spacing` | danger | Padding/margin/gap/size in px that isn't a multiple of 4 | multiples of 4px |
+| `prefer-spacing-token` | warn | On-scale bracketed value where a named token exists (e.g. `gf-p-[16px]` → `gf-p-4`) | see Spacing in §Design Token System |
+| `off-scale-font-size` | danger | `text-[Xpx]` with a non-typography size | 10, 12, 14, 16, 20, 32 px |
+| `off-scale-line-height` | warn | `leading-[Xpx]` not on scale (button md's 18px is an allowed exception) | 12, 16, 20, 24, 40 px |
+| `off-scale-font-weight` | danger | `font-[XXX]` not in the Haffer weight set | 430 / 570 / 670 / 790 |
+| `off-scale-radius` | danger | `rounded-[Xpx]` not on scale | 12 (inner), 16 (outer), 999 (full) |
+| `raw-hex-with-token` | danger | Raw hex where a semantic token exists, e.g. `#FC79C1` → `s-action-primary` | see Colors in §Design Token System |
+
+Each violation carries `{rule, severity, message, actual, expected, file, line}` — the panel displays this as a row-per-rule explanation under every auto-flagged story. When the push flow sends a story to Paper's ADHOC page, the same explanation is rendered as a banner *inside the artboard* so the designer sees why it arrived there.
+
+Add more rules in `scripts/semantic-lint.mjs` under `PER_TOKEN_RULES` or `PER_STRING_RULES`. The CLI is standalone: `node scripts/semantic-lint.mjs` exits 1 if any violations are present, handy for CI.

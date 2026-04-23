@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "garden-storybook",
+      "runtimeExecutable": "yarn",
+      "runtimeArgs": ["storybook"],
+      "port": 6008,
+      "cwd": "/Users/rakesh/Documents/Garden/garden-storybook"
+    }
+  ]
+}

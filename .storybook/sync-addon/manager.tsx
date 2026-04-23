@@ -56,6 +56,22 @@ async function startSync() {
   }
 }
 
+async function startPrune() {
+  try {
+    const r = await fetch(`${SERVER}/api/sync/prune`, { method: "POST" });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      const msg = `could not start prune: ${j.reason || r.statusText}`;
+      append(`⚠ ${msg}`);
+      notify("Prune failed to start", msg);
+    }
+  } catch {
+    const msg = `sync server unreachable at ${SERVER}`;
+    append(`⚠ ${msg}`);
+    notify("Sync server unreachable", msg);
+  }
+}
+
 function notify(title: string, body: string) {
   try {
     addons.getChannel().emit("NOTIFY_REQUEST", {
@@ -107,6 +123,9 @@ function SyncPanel() {
       <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12 }}>
         <Button variant="solid" disabled={s.running} onClick={() => { openPanel(); startSync(); }}>
           {s.running ? "Syncing…" : "Sync from Paper"}
+        </Button>
+        <Button variant="outline" disabled={s.running} onClick={() => { openPanel(); startPrune(); }}>
+          {s.running ? "Running…" : "Prune only"}
         </Button>
         <div style={{ display: "flex", gap: 4, marginLeft: 12 }}>
           <button onClick={() => setTab("log")} style={tabStyle(tab === "log")}>Live log</button>

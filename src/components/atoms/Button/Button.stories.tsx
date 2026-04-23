@@ -29,6 +29,8 @@ export const Primary: Story = {
     size: "md",
     children: "Button md",
   },
+  tags: ["adhoc"],
+  parameters: { adhoc: { note: "auto-lint (warn): line-height 18px is off-scale (button md's 18px is an allowed exception — otherwise fix this)", severity: "warn", source: "lint" } },
 };
 
 export const Secondary: Story = {
@@ -37,6 +39,8 @@ export const Secondary: Story = {
     size: "md",
     children: "Button md",
   },
+  tags: ["adhoc"],
+  parameters: { adhoc: { note: "auto-lint (warn): line-height 18px is off-scale (button md's 18px is an allowed exception — otherwise fix this)", severity: "warn", source: "lint" } },
 };
 
 export const Tertiary: Story = {
@@ -45,6 +49,8 @@ export const Tertiary: Story = {
     size: "md",
     children: "Button md",
   },
+  tags: ["adhoc"],
+  parameters: { adhoc: { note: "auto-lint (warn): line-height 18px is off-scale (button md's 18px is an allowed exception — otherwise fix this)", severity: "warn", source: "lint" } },
 };
 
 export const Disabled: Story = {
@@ -54,6 +60,8 @@ export const Disabled: Story = {
     disabled: true,
     children: "Button md",
   },
+  tags: ["adhoc"],
+  parameters: { adhoc: { note: "auto-lint (warn): line-height 18px is off-scale (button md's 18px is an allowed exception — otherwise fix this)", severity: "warn", source: "lint" } },
 };
 
 export const Small: Story = {
@@ -62,6 +70,8 @@ export const Small: Story = {
     size: "sm",
     children: "Button sm",
   },
+  tags: ["adhoc"],
+  parameters: { adhoc: { note: "auto-lint (warn): line-height 18px is off-scale (button md's 18px is an allowed exception — otherwise fix this)", severity: "warn", source: "lint" } },
 };
 
 export const Large: Story = {
@@ -70,9 +80,13 @@ export const Large: Story = {
     size: "lg",
     children: "Button lg",
   },
+  tags: ["adhoc"],
+  parameters: { adhoc: { note: "auto-lint (warn): line-height 18px is off-scale (button md's 18px is an allowed exception — otherwise fix this)", severity: "warn", source: "lint" } },
 };
 
 export const DefaultStates: Story = {
+  tags: ["adhoc"],
+  parameters: { adhoc: { note: "auto-lint (warn): line-height 18px is off-scale (button md's 18px is an allowed exception — otherwise fix this)", severity: "warn", source: "lint" } },
   render: () => (
     <div className="gf-flex gf-flex-col gf-gap-4">
       <div className="gf-font-haffer gf-font-medium gf-text-text-h5 gf-leading-text-s gf-text-s-text-secondary gf-tracking-widest gf-uppercase">
@@ -91,6 +105,8 @@ export const DefaultStates: Story = {
 };
 
 export const HoverStates: Story = {
+  tags: ["adhoc"],
+  parameters: { adhoc: { note: "auto-lint (warn): line-height 18px is off-scale (button md's 18px is an allowed exception — otherwise fix this)", severity: "warn", source: "lint" } },
   render: () => (
     <div className="gf-flex gf-flex-col gf-gap-4">
       <div className="gf-font-haffer gf-font-medium gf-text-text-h5 gf-leading-text-s gf-text-s-text-secondary gf-tracking-widest gf-uppercase">

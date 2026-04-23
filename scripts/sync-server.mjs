@@ -1,28 +1,55 @@
 #!/usr/bin/env node
+//
+// Paper ↔ Storybook sync bridge.
+//
+// Endpoints:
+//   GET  /api/health
+//   GET  /api/sync/status            — paper → storybook run state
+//   POST /api/sync/start             — kick off paper → storybook sync
+//   GET  /api/sync/events            — SSE log stream
+//   GET  /api/sync/history           — SYNC_HISTORY.md
+//
+//   GET  /api/adhoc/stories          — all stories + their tags
+//   POST /api/adhoc/flag             — add `adhoc` tag (+optional note)
+//   POST /api/adhoc/unflag           — remove `adhoc` tag (approve)
+//   POST /api/adhoc/note             — update note on a flagged story
+//   POST /api/adhoc/push             — push flagged stories → Paper ADHOC page
+//   POST /api/adhoc/pull             — pull Paper ADHOC artboards → stories
+//
+//   GET  /api/adhoc/git-status       — branch + dirty files
+//   POST /api/adhoc/commit           — git add + commit (paths optional)
+
 import { spawn, execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { readFileSync, writeFileSync, existsSync, appendFileSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
+
 import {
-  readRegistry,
-  writeRegistry,
-  upsertEntry,
-  findEntry,
-  listComponents,
-  snapshotAllVariants,
-  diffNewVariants,
-  parseSignature,
-} from "./adhoc-lib.mjs";
+  listStories,
+  listAdhocStories,
+  findStoryById,
+  addAdhocTag,
+  removeAdhocTag,
+  setAdhocNote,
+} from "./adhoc-tags.mjs";
+import { lintAll, summariseViolations } from "./semantic-lint.mjs";
+import { extractKeepSet, listDiskComponents, plan as planPrune, executePrune } from "./prune.mjs";
 
 const PORT = Number(process.env.SYNC_PORT || 6007);
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const PROMPT_PATH = resolve(REPO_ROOT, ".claude/sync-prompt.md");
+const SYNC_PROMPT_PATH = resolve(REPO_ROOT, ".claude/sync-prompt.md");
+const PUSH_PROMPT_PATH = resolve(REPO_ROOT, ".claude/adhoc-push-prompt.md");
+const PULL_PROMPT_PATH = resolve(REPO_ROOT, ".claude/adhoc-pull-prompt.md");
+const PRUNE_PROMPT_PATH = resolve(REPO_ROOT, ".claude/prune-prompt.md");
 const HISTORY_PATH = resolve(REPO_ROOT, "SYNC_HISTORY.md");
 const TIMEOUT_MS = Number(process.env.SYNC_TIMEOUT_MS || 15 * 60 * 1000);
 
+// ---------- broadcast / state (shared across sync + push + pull) ----------
+
 const state = {
   running: false,
+  runKind: null, // "sync" | "push" | "pull"
   startedAt: null,
   finishedAt: null,
   exitCode: null,
@@ -31,8 +58,8 @@ const state = {
   summary: null,
 };
 
-function ts() { return new Date().toISOString().slice(11, 23); }
-function log(...a) { console.log(`[sync ${ts()}]`, ...a); }
+const ts = () => new Date().toISOString().slice(11, 23);
+const log = (...a) => console.log(`[sync ${ts()}]`, ...a);
 
 function broadcast(event) {
   const line = `data: ${JSON.stringify(event)}\n\n`;
@@ -43,33 +70,46 @@ function broadcast(event) {
   }
 }
 
+// ---------- git helpers ----------
+
 function gitSnapshot() {
-  try {
-    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT }).toString().trim();
-    return head;
-  } catch { return null; }
+  try { return execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT }).toString().trim(); }
+  catch { return null; }
 }
 
-function gitChanges(since) {
+function gitStatusSummary() {
+  try {
+    const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: REPO_ROOT }).toString().trim();
+    const porcelain = execFileSync("git", ["status", "--porcelain"], { cwd: REPO_ROOT }).toString().trim();
+    const files = porcelain ? porcelain.split("\n").filter(Boolean).map((l) => l.slice(3)) : [];
+    return { branch, clean: files.length === 0, files };
+  } catch (e) {
+    return { branch: null, clean: true, files: [], error: e.message };
+  }
+}
+
+function gitChangesSince(prevHead) {
   try {
     const porcelain = execFileSync("git", ["status", "--porcelain"], { cwd: REPO_ROOT }).toString().trim();
-    const files = porcelain.split("\n").filter(Boolean).map(l => l.slice(3));
+    const files = porcelain.split("\n").filter(Boolean).map((l) => l.slice(3));
     let diffstat = "";
     try { diffstat = execFileSync("git", ["diff", "--stat", "--", "src"], { cwd: REPO_ROOT }).toString().trim(); } catch {}
-    return { files, diffstat, head: gitSnapshot(), prevHead: since };
-  } catch { return { files: [], diffstat: "", head: null, prevHead: since }; }
+    return { files, diffstat, head: gitSnapshot(), prevHead };
+  } catch { return { files: [], diffstat: "", head: null, prevHead }; }
 }
 
-function extractSummary(allOutput) {
-  const m = allOutput.match(/=== SYNC SUMMARY ===([\s\S]*?)=== END SYNC SUMMARY ===/);
+// ---------- history ----------
+
+const extractSummary = (out) => {
+  const m = out.match(/=== (?:SYNC|PUSH|PULL) SUMMARY ===([\s\S]*?)=== END (?:SYNC|PUSH|PULL) SUMMARY ===/);
   return m ? m[1].trim() : null;
-}
+};
 
 function writeHistoryEntry(entry) {
-  const header = `## ${entry.when}  ·  exit ${entry.exitCode}  ·  ${entry.durationSec}s\n\n`;
+  const header = `## ${entry.when}  ·  ${entry.kind}  ·  exit ${entry.exitCode}  ·  ${entry.durationSec}s\n\n`;
   const summary = entry.summary ? `\`\`\`\n${entry.summary}\n\`\`\`\n\n` : `_(no summary block emitted — check server logs)_\n\n`;
   const changed = entry.changes.files.length
-    ? `**Changed files (${entry.changes.files.length}):**\n\n${entry.changes.files.map(f => `- \`${f}\``).join("\n")}\n\n${entry.changes.diffstat ? "```\n" + entry.changes.diffstat + "\n```\n\n" : ""}`
+    ? `**Changed files (${entry.changes.files.length}):**\n\n${entry.changes.files.map((f) => `- \`${f}\``).join("\n")}\n\n${entry.changes.diffstat ? "```\n" + entry.changes.diffstat + "\n```\n\n" : ""}`
     : `_No file changes detected._\n\n`;
   const commit = entry.changes.head ? `HEAD: \`${entry.changes.head.slice(0, 10)}\`${entry.changes.prevHead && entry.changes.prevHead !== entry.changes.head ? ` (was \`${entry.changes.prevHead.slice(0, 10)}\`)` : ""}\n\n` : "";
   const body = header + commit + summary + changed + "---\n\n";
@@ -78,32 +118,33 @@ function writeHistoryEntry(entry) {
     writeFileSync(HISTORY_PATH, `# Sync history\n\nAutogenerated — most recent run on top.\n\n`);
   }
   const existing = readFileSync(HISTORY_PATH, "utf8");
-  const [head, rest] = existing.split(/\n(?=##\s|$)/, 2);
   const headPart = existing.includes("\n##") ? existing.split("\n##")[0] + "\n" : existing;
   const tail = existing.includes("\n##") ? "##" + existing.split("\n##").slice(1).join("\n##") : "";
   writeFileSync(HISTORY_PATH, headPart + body + tail);
-  log("history entry written to SYNC_HISTORY.md");
 }
 
-function runSync() {
-  if (state.running) { log("rejected start — already running"); return { ok: false, reason: "already-running" }; }
-  if (!existsSync(PROMPT_PATH)) { log("prompt missing"); return { ok: false, reason: "sync-prompt.md missing" }; }
-  const prompt = readFileSync(PROMPT_PATH, "utf8");
+// ---------- Claude runner (shared by sync / push / pull) ----------
+
+function runClaude({ kind, promptPath, contextPrompt }) {
+  if (state.running) return { ok: false, reason: "already-running", runKind: state.runKind };
+  if (!existsSync(promptPath)) return { ok: false, reason: `${promptPath} missing` };
+
+  const basePrompt = readFileSync(promptPath, "utf8");
+  const prompt = contextPrompt ? `${basePrompt}\n\n---\n\n${contextPrompt}` : basePrompt;
   const prevHead = gitSnapshot();
-  const variantSnapshot = snapshotAllVariants(REPO_ROOT);
 
   state.running = true;
+  state.runKind = kind;
   state.startedAt = Date.now();
   state.finishedAt = null;
   state.exitCode = null;
   state.log = [];
   state.summary = null;
-  broadcast({ type: "start", at: state.startedAt });
+  broadcast({ type: "start", kind, at: state.startedAt });
 
-  // Preflight: list MCP servers so users can see whether paper is attached.
+  // Preflight — report whether Paper MCP is attached.
   try {
     const mcpList = execFileSync("claude", ["mcp", "list"], { cwd: REPO_ROOT }).toString().trim();
-    log("mcp list:\n" + mcpList);
     broadcast({ type: "stdout", line: `▶ claude mcp list:\n${mcpList}` });
     if (!/\bpaper\b/i.test(mcpList)) {
       broadcast({ type: "stdout", line: `⚠ warning: no "paper" entry in claude mcp list — Paper MCP may not be attached to this run` });
@@ -113,14 +154,17 @@ function runSync() {
   }
 
   const args = ["-p", prompt, "--dangerously-skip-permissions", "--verbose"];
-  log(`spawning: claude -p <${prompt.length} chars> --dangerously-skip-permissions --verbose`);
-  log("cwd:", REPO_ROOT);
-  const child = spawn("claude", args, { cwd: REPO_ROOT, env: process.env });
-  log(`pid ${child.pid}`);
-  broadcast({ type: "stdout", line: `▶ pid ${child.pid} started` });
+  log(`spawning (${kind}): claude -p <${prompt.length} chars>`);
+  // `stdio: ['ignore', ...]` signals "no stdin coming" so claude doesn't
+  // print its 3-second-no-stdin warning on every run.
+  const child = spawn("claude", args, {
+    cwd: REPO_ROOT,
+    env: process.env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  broadcast({ type: "stdout", line: `▶ ${kind} pid ${child.pid} started` });
 
   const killer = setTimeout(() => {
-    log(`TIMEOUT after ${TIMEOUT_MS}ms — killing pid ${child.pid}`);
     broadcast({ type: "stdout", line: `⚠ timeout after ${TIMEOUT_MS / 1000}s — killing process` });
     try { child.kill("SIGKILL"); } catch {}
   }, TIMEOUT_MS);
@@ -137,19 +181,18 @@ function runSync() {
         const line = buf.slice(0, idx);
         buf = buf.slice(idx + 1);
         if (!line.trim()) continue;
-        console.log(`[sync ${ts()}] ${channel} | ${line}`);
+        console.log(`[${kind} ${ts()}] ${channel} | ${line}`);
         broadcast({ type: channel, line });
       }
     });
     stream.on("end", () => {
-      if (buf.trim()) { console.log(`[sync ${ts()}] ${channel} | ${buf}`); broadcast({ type: channel, line: buf }); }
+      if (buf.trim()) broadcast({ type: channel, line: buf });
     });
   };
   pipe(child.stdout, "stdout");
   pipe(child.stderr, "stderr");
 
   child.on("error", (err) => {
-    log("spawn error:", err.message);
     if (err.code === "ENOENT") broadcast({ type: "error", message: "`claude` CLI not found on PATH" });
     else broadcast({ type: "error", message: err.message });
   });
@@ -160,66 +203,107 @@ function runSync() {
     state.finishedAt = Date.now();
     state.exitCode = code;
     const durationSec = ((state.finishedAt - state.startedAt) / 1000).toFixed(1);
-    log(`exited with code ${code} after ${durationSec}s`);
-
     const summary = extractSummary(combined);
     state.summary = summary;
-    const changes = gitChanges(prevHead);
-    log(`changes: ${changes.files.length} files`);
+    const changes = gitChangesSince(prevHead);
+
+    // Detect common failure signatures so the panel surfaces an actionable
+    // message instead of just "exit 1".
+    const authFailed = /Failed to authenticate|authentication_error|401.*authentication/i.test(combined);
+    const runFailed = code !== 0;
+    if (authFailed) {
+      broadcast({
+        type: "error",
+        message: "Sub-Claude failed to authenticate. The sync server spawned `claude` as a subprocess and it returned 401. Run `claude login` in the terminal where you started `yarn sync:server` (or export a valid ANTHROPIC_API_KEY), then try again.",
+      });
+    }
+
+    // If the run failed (auth, timeout, claude errored), skip the tree-
+    // mutating side effects. Running lint on a half-dead tree and
+    // auto-flagging stale components that were SUPPOSED to be pruned
+    // is exactly the wrong thing to do.
+    if (runFailed) {
+      broadcast({ type: "stdout", line: `▶ run failed (exit ${code}) — skipping prune + lint. Fix the failure above and re-run.` });
+    }
+
+    // Post-sync prune: Paper is the source of truth.
+    // Parse the KEEP SET block Claude emitted, then deterministically
+    // delete any component dir not in the list.
+    if (!runFailed && (kind === "sync" || kind === "prune")) {
+      try {
+        const keep = extractKeepSet(combined);
+        const disk = listDiskComponents(REPO_ROOT);
+        const p = planPrune(keep, disk);
+        if (p.abort) {
+          broadcast({ type: "stdout", line: `▶ prune: skipped — ${p.abort}` });
+        } else {
+          const r = executePrune(REPO_ROOT, p);
+          if (r.deleted.length) {
+            broadcast({
+              type: "stdout",
+              line: `▶ prune: deleted ${r.deleted.length} stale ${r.deleted.length === 1 ? "component" : "components"}`,
+            });
+            for (const d of r.deleted) {
+              broadcast({ type: "stdout", line: `   pruned: ${d.tier}/${d.name}` });
+            }
+            if (r.index.changed) {
+              broadcast({
+                type: "stdout",
+                line: `   src/index.ts: removed ${r.index.removed} export line${r.index.removed === 1 ? "" : "s"}${r.index.added.length ? `, added ${r.index.added.length}` : ""}`,
+              });
+            }
+          } else {
+            broadcast({ type: "stdout", line: `▶ prune: clean — ${p.kept.length} component${p.kept.length === 1 ? "" : "s"} match Paper` });
+          }
+        }
+      } catch (e) {
+        broadcast({ type: "stdout", line: `⚠ prune failed: ${e.message}` });
+      }
+    }
 
     try {
       writeHistoryEntry({
         when: new Date(state.startedAt).toISOString(),
+        kind,
         exitCode: code,
         durationSec,
         summary,
-        changes,
+        changes: gitChangesSince(prevHead), // re-read post-prune
       });
-      broadcast({ type: "stdout", line: `▶ SYNC_HISTORY.md updated (${changes.files.length} changed file${changes.files.length === 1 ? "" : "s"})` });
+      broadcast({ type: "stdout", line: `▶ SYNC_HISTORY.md updated` });
     } catch (e) {
-      log("history write failed:", e.message);
       broadcast({ type: "stdout", line: `⚠ history write failed: ${e.message}` });
     }
 
-    try {
-      const after = snapshotAllVariants(REPO_ROOT);
-      const added = diffNewVariants(variantSnapshot, after);
-      if (added.length) {
-        const reg = readRegistry(REPO_ROOT);
-        const now = new Date().toISOString();
-        for (const a of added) {
-          const existing = findEntry(reg, a.component, a.variantSig);
-          if (existing && existing.status === "VERIFIED") continue;
-          upsertEntry(reg, {
-            component: a.component,
-            variantSig: a.variantSig,
-            variantArgs: parseSignature(a.variantSig),
-            status: "UNVERIFIED",
-            description: "",
-            flaggedAt: existing?.flaggedAt || now,
-            flaggedBy: "sync",
-            history: [
-              ...(existing?.history || []),
-              { at: now, action: "flag", by: "sync", note: "new variant from paper sync" },
-            ],
+    // Post-sync lint: scan every component, auto-flag stories of
+    // violating ones with source="lint" severity="danger".
+    // Only after a SUCCESSFUL paper → storybook sync.
+    if (!runFailed && kind === "sync") {
+      try {
+        const result = autoFlagFromLint();
+        if (result.flagged.length) {
+          broadcast({
+            type: "stdout",
+            line: `▶ semantic lint: auto-flagged ${result.flagged.length} stor${result.flagged.length === 1 ? "y" : "ies"} (${result.componentCount} component${result.componentCount === 1 ? "" : "s"} violating)`,
           });
+          for (const f of result.flagged) {
+            broadcast({ type: "stdout", line: `   danger · ${f.id} · ${f.note}` });
+          }
+        } else {
+          broadcast({ type: "stdout", line: `▶ semantic lint: clean — no violations` });
         }
-        writeRegistry(REPO_ROOT, reg);
-        broadcast({
-          type: "stdout",
-          line: `▶ auto-flagged ${added.length} new variant${added.length === 1 ? "" : "s"} as UNVERIFIED`,
-        });
+      } catch (e) {
+        broadcast({ type: "stdout", line: `⚠ semantic lint failed: ${e.message}` });
       }
-    } catch (e) {
-      log("auto-flag failed:", e.message);
-      broadcast({ type: "stdout", line: `⚠ auto-flag failed: ${e.message}` });
     }
 
-    broadcast({ type: "done", exitCode: code, at: state.finishedAt, changedFiles: changes.files });
+    broadcast({ type: "done", kind, exitCode: code, at: state.finishedAt, changedFiles: changes.files, authFailed });
   });
 
-  return { ok: true };
+  return { ok: true, kind };
 }
+
+// ---------- HTTP ----------
 
 const corsHeaders = {
   "access-control-allow-origin": "*",
@@ -227,30 +311,56 @@ const corsHeaders = {
   "access-control-allow-headers": "content-type",
 };
 
+function sendJson(res, code, body) {
+  res.writeHead(code, { "content-type": "application/json", ...corsHeaders });
+  res.end(JSON.stringify(body));
+}
+
+function readJson(req, res, cb) {
+  let chunks = "";
+  req.setEncoding("utf8");
+  req.on("data", (c) => {
+    chunks += c;
+    if (chunks.length > 64 * 1024) req.destroy();
+  });
+  req.on("end", () => {
+    try { cb(chunks ? JSON.parse(chunks) : {}); }
+    catch (e) { sendJson(res, 400, { ok: false, error: `invalid JSON: ${e.message}` }); }
+  });
+}
+
 const server = createServer((req, res) => {
   console.log(`[sync ${ts()}] ${req.method} ${req.url} from ${req.socket.remoteAddress}`);
   if (req.method === "OPTIONS") { res.writeHead(204, corsHeaders); return res.end(); }
 
+  // ---------- health ----------
   if (req.url === "/api/health") {
-    res.writeHead(200, { "content-type": "application/json", ...corsHeaders });
-    return res.end(JSON.stringify({ ok: true, running: state.running }));
+    return sendJson(res, 200, { ok: true, running: state.running, runKind: state.runKind });
   }
 
+  // ---------- paper → storybook sync ----------
   if (req.url === "/api/sync/status") {
-    res.writeHead(200, { "content-type": "application/json", ...corsHeaders });
-    return res.end(JSON.stringify({
+    return sendJson(res, 200, {
       running: state.running,
+      runKind: state.runKind,
       startedAt: state.startedAt,
       finishedAt: state.finishedAt,
       exitCode: state.exitCode,
       summary: state.summary,
-    }));
+    });
   }
 
   if (req.method === "POST" && req.url === "/api/sync/start") {
-    const result = runSync();
-    res.writeHead(result.ok ? 200 : 409, { "content-type": "application/json", ...corsHeaders });
-    return res.end(JSON.stringify(result));
+    const result = runClaude({ kind: "sync", promptPath: SYNC_PROMPT_PATH });
+    return sendJson(res, result.ok ? 200 : 409, result);
+  }
+
+  // Force a prune without a full sync: spawn a lightweight Claude that
+  // only enumerates Paper and emits KEEP SET; the close-handler above
+  // parses it and deletes.
+  if (req.method === "POST" && req.url === "/api/sync/prune") {
+    const result = runClaude({ kind: "prune", promptPath: PRUNE_PROMPT_PATH });
+    return sendJson(res, result.ok ? 200 : 409, result);
   }
 
   if (req.url === "/api/sync/events") {
@@ -273,109 +383,101 @@ const server = createServer((req, res) => {
     return res.end(body);
   }
 
-  // ---------- ADHOC pipeline endpoints ----------
-
-  if (req.url === "/api/adhoc/components") {
-    res.writeHead(200, { "content-type": "application/json", ...corsHeaders });
-    return res.end(JSON.stringify({ components: listComponents(REPO_ROOT) }));
+  // ---------- ADHOC: list / flag / unflag / note ----------
+  if (req.url === "/api/adhoc/stories") {
+    return sendJson(res, 200, { stories: listStories(REPO_ROOT) });
   }
 
-  if (req.url === "/api/adhoc/entries") {
-    const reg = readRegistry(REPO_ROOT);
-    res.writeHead(200, { "content-type": "application/json", ...corsHeaders });
-    return res.end(JSON.stringify({ entries: reg.entries }));
+  if (req.url === "/api/adhoc/lint") {
+    const byComponent = lintAll(REPO_ROOT);
+    const summary = {};
+    for (const [comp, vs] of Object.entries(byComponent)) {
+      summary[comp] = { count: vs.length, top: vs[0], all: vs };
+    }
+    return sendJson(res, 200, { byComponent: summary });
   }
 
-  if (req.url === "/api/adhoc/git-status") {
-    res.writeHead(200, { "content-type": "application/json", ...corsHeaders });
-    return res.end(JSON.stringify(gitStatusSummary()));
+  if (req.method === "POST" && req.url === "/api/adhoc/lint/run") {
+    try {
+      const r = autoFlagFromLint();
+      sendJson(res, 200, r);
+    } catch (e) { sendJson(res, 500, { ok: false, error: e.message }); }
+    return;
   }
 
   if (req.method === "POST" && req.url === "/api/adhoc/flag") {
     return readJson(req, res, (body) => {
-      const { component, variantSig, description } = body || {};
-      if (!component || !variantSig) {
-        return sendJson(res, 400, { ok: false, error: "component and variantSig required" });
-      }
-      const reg = readRegistry(REPO_ROOT);
-      const existing = findEntry(reg, component, variantSig);
-      if (existing && existing.status === "VERIFIED") {
-        return sendJson(res, 409, { ok: false, error: "variant is verified; unflag first" });
-      }
-      const now = new Date().toISOString();
-      const entry = {
-        component,
-        variantSig,
-        variantArgs: parseSignature(variantSig),
-        status: description ? "CHANGE_REQUESTED" : "UNVERIFIED",
-        description: description || "",
-        flaggedAt: existing?.flaggedAt || now,
-        flaggedBy: "user",
-        history: [
-          ...(existing?.history || []),
-          { at: now, action: description ? "request-change" : "flag", by: "user", note: description || "" },
-        ],
-      };
-      upsertEntry(reg, entry);
-      writeRegistry(REPO_ROOT, reg);
-      sendJson(res, 200, { ok: true, entry });
+      const { storyId, note } = body || {};
+      if (!storyId) return sendJson(res, 400, { ok: false, error: "storyId required" });
+      try {
+        const s = addAdhocTag(REPO_ROOT, storyId, note || "");
+        sendJson(res, 200, { ok: true, story: s });
+      } catch (e) { sendJson(res, 404, { ok: false, error: e.message }); }
     });
   }
 
-  if (req.method === "POST" && req.url === "/api/adhoc/approve") {
+  if (req.method === "POST" && req.url === "/api/adhoc/unflag") {
     return readJson(req, res, (body) => {
-      const { component, variantSig } = body || {};
-      const reg = readRegistry(REPO_ROOT);
-      const e = findEntry(reg, component, variantSig);
-      if (!e) return sendJson(res, 404, { ok: false, error: "entry not found" });
-      e.status = "VERIFIED";
-      e.description = "";
-      e.history.push({ at: new Date().toISOString(), action: "approve", by: "user" });
-      writeRegistry(REPO_ROOT, reg);
-      sendJson(res, 200, { ok: true, entry: e });
+      const { storyId } = body || {};
+      if (!storyId) return sendJson(res, 400, { ok: false, error: "storyId required" });
+      try {
+        const s = removeAdhocTag(REPO_ROOT, storyId);
+        sendJson(res, 200, { ok: true, story: s });
+      } catch (e) { sendJson(res, 404, { ok: false, error: e.message }); }
     });
   }
 
-  if (req.method === "POST" && req.url === "/api/adhoc/ignore") {
+  if (req.method === "POST" && req.url === "/api/adhoc/note") {
     return readJson(req, res, (body) => {
-      const { component, variantSig } = body || {};
-      const reg = readRegistry(REPO_ROOT);
-      const e = findEntry(reg, component, variantSig);
-      if (!e) return sendJson(res, 404, { ok: false, error: "entry not found" });
-      e.status = "IGNORED";
-      e.history.push({ at: new Date().toISOString(), action: "ignore", by: "user" });
-      writeRegistry(REPO_ROOT, reg);
-      sendJson(res, 200, { ok: true, entry: e });
+      const { storyId, note } = body || {};
+      if (!storyId) return sendJson(res, 400, { ok: false, error: "storyId required" });
+      try {
+        const s = setAdhocNote(REPO_ROOT, storyId, note || "");
+        sendJson(res, 200, { ok: true, story: s });
+      } catch (e) { sendJson(res, 400, { ok: false, error: e.message }); }
     });
   }
 
-  if (req.method === "POST" && req.url === "/api/adhoc/request-change") {
+  // ---------- ADHOC: push (storybook → paper ADHOC page) ----------
+  if (req.method === "POST" && req.url === "/api/adhoc/push") {
     return readJson(req, res, (body) => {
-      const { component, variantSig, description } = body || {};
-      if (!component || !variantSig || !description) {
-        return sendJson(res, 400, { ok: false, error: "component, variantSig, description required" });
+      const ids = Array.isArray(body?.storyIds) ? body.storyIds : null;
+      const pool = ids
+        ? ids.map((id) => findStoryById(REPO_ROOT, id)).filter(Boolean)
+        : listAdhocStories(REPO_ROOT);
+      if (pool.length === 0) {
+        return sendJson(res, 400, { ok: false, error: "no flagged stories to push" });
       }
-      const reg = readRegistry(REPO_ROOT);
-      const existing = findEntry(reg, component, variantSig);
-      const now = new Date().toISOString();
-      const entry = {
-        component,
-        variantSig,
-        variantArgs: parseSignature(variantSig),
-        status: "CHANGE_REQUESTED",
-        description,
-        flaggedAt: existing?.flaggedAt || now,
-        flaggedBy: existing?.flaggedBy || "user",
-        history: [
-          ...(existing?.history || []),
-          { at: now, action: "request-change", by: "user", note: description },
-        ],
-      };
-      upsertEntry(reg, entry);
-      writeRegistry(REPO_ROOT, reg);
-      runChangeRequest(entry);
-      sendJson(res, 202, { ok: true, entry, queued: true });
+      const context = buildPushContext(pool);
+      const result = runClaude({
+        kind: "push",
+        promptPath: PUSH_PROMPT_PATH,
+        contextPrompt: context,
+      });
+      sendJson(res, result.ok ? 202 : 409, { ...result, count: pool.length });
     });
+  }
+
+  // ---------- ADHOC: pull (paper ADHOC page → storybook) ----------
+  if (req.method === "POST" && req.url === "/api/adhoc/pull") {
+    return readJson(req, res, (body) => {
+      const ids = Array.isArray(body?.storyIds) ? body.storyIds : null;
+      const pool = ids
+        ? ids.map((id) => findStoryById(REPO_ROOT, id)).filter(Boolean)
+        : listAdhocStories(REPO_ROOT);
+      const context = buildPullContext(pool);
+      const result = runClaude({
+        kind: "pull",
+        promptPath: PULL_PROMPT_PATH,
+        contextPrompt: context,
+      });
+      sendJson(res, result.ok ? 202 : 409, { ...result, count: pool.length });
+    });
+  }
+
+  // ---------- ADHOC: git helpers ----------
+  if (req.url === "/api/adhoc/git-status") {
+    return sendJson(res, 200, gitStatusSummary());
   }
 
   if (req.method === "POST" && req.url === "/api/adhoc/commit") {
@@ -384,19 +486,12 @@ const server = createServer((req, res) => {
       const paths = Array.isArray(body?.paths) ? body.paths : null;
       if (!message) return sendJson(res, 400, { ok: false, error: "commit message required" });
       try {
-        if (paths && paths.length) {
-          execFileSync("git", ["add", "--", ...paths], { cwd: REPO_ROOT });
-        } else {
-          execFileSync("git", ["add", "-A"], { cwd: REPO_ROOT });
-        }
-        const staged = execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: REPO_ROOT })
-          .toString()
-          .trim();
+        if (paths && paths.length) execFileSync("git", ["add", "--", ...paths], { cwd: REPO_ROOT });
+        else execFileSync("git", ["add", "-A"], { cwd: REPO_ROOT });
+        const staged = execFileSync("git", ["diff", "--cached", "--name-only"], { cwd: REPO_ROOT }).toString().trim();
         if (!staged) return sendJson(res, 400, { ok: false, error: "nothing to commit" });
         execFileSync("git", ["commit", "-m", message], { cwd: REPO_ROOT });
-        const sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: REPO_ROOT })
-          .toString()
-          .trim();
+        const sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: REPO_ROOT }).toString().trim();
         sendJson(res, 200, { ok: true, sha, files: staged.split("\n") });
       } catch (e) {
         const stderr = e.stderr ? e.stderr.toString() : "";
@@ -409,103 +504,100 @@ const server = createServer((req, res) => {
   res.end("not found");
 });
 
-// ---------- ADHOC helpers ----------
+// ---------- push / pull context builders ----------
 
-function sendJson(res, code, body) {
-  res.writeHead(code, { "content-type": "application/json", ...corsHeaders });
-  res.end(JSON.stringify(body));
-}
+// Run the semantic linter, then for every component with violations, auto-tag
+// all its stories with { source: "lint", severity: "danger", note: <reason> }.
+// If a user has already manually flagged a story (source !== "lint"), we leave
+// it alone so we don't clobber their note. If a story was previously auto-lint
+// flagged but the component is now clean, we clear the auto-flag.
+function autoFlagFromLint() {
+  const byComponent = lintAll(REPO_ROOT);
+  const stories = listStories(REPO_ROOT);
+  const flagged = [];
+  const cleared = [];
 
-function readJson(req, res, cb) {
-  let chunks = "";
-  req.setEncoding("utf8");
-  req.on("data", (c) => {
-    chunks += c;
-    if (chunks.length > 64 * 1024) req.destroy();
-  });
-  req.on("end", () => {
-    try {
-      cb(chunks ? JSON.parse(chunks) : {});
-    } catch (e) {
-      sendJson(res, 400, { ok: false, error: `invalid JSON: ${e.message}` });
+  // 1. Auto-flag stories whose component still violates.
+  for (const [component, violations] of Object.entries(byComponent)) {
+    const maxSeverity = violations.some((v) => v.severity === "danger") ? "danger" : "warn";
+    const note = summariseViolations(violations);
+    for (const s of stories.filter((x) => x.component === component)) {
+      if (s.isAdhoc && s.source !== "lint") continue; // user-owned, don't touch
+      const applied = addAdhocTag(REPO_ROOT, s.id, note, { severity: maxSeverity, source: "lint" });
+      flagged.push({ id: applied.id, note, severity: maxSeverity });
     }
-  });
-}
-
-function runChangeRequest(entry) {
-  const prompt = buildChangeRequestPrompt(entry);
-  try {
-    const child = spawn("claude", ["-p", prompt, "--dangerously-skip-permissions"], {
-      cwd: REPO_ROOT,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let out = "";
-    child.stdout.on("data", (c) => {
-      out += c;
-      broadcast({ type: "stdout", line: `[adhoc ${entry.component}/${entry.variantSig}] ${String(c).trim()}` });
-    });
-    child.stderr.on("data", (c) => {
-      broadcast({ type: "stderr", line: `[adhoc ${entry.component}/${entry.variantSig}] ${String(c).trim()}` });
-    });
-    child.on("close", (code) => {
-      const reg = readRegistry(REPO_ROOT);
-      const e = findEntry(reg, entry.component, entry.variantSig);
-      if (e) {
-        e.history.push({
-          at: new Date().toISOString(),
-          action: "change-request-run",
-          by: "claude",
-          note: `exit ${code}`,
-        });
-        writeRegistry(REPO_ROOT, reg);
-      }
-      broadcast({
-        type: "stdout",
-        line: `[adhoc ${entry.component}/${entry.variantSig}] claude exited ${code}`,
-      });
-    });
-  } catch (e) {
-    broadcast({ type: "error", message: `change-request spawn failed: ${e.message}` });
   }
+
+  // 2. Clear auto-flags on stories whose component is now clean.
+  const dirtyComponents = new Set(Object.keys(byComponent));
+  for (const s of stories) {
+    if (!s.isAdhoc) continue;
+    if (s.source !== "lint") continue;
+    if (dirtyComponents.has(s.component)) continue;
+    removeAdhocTag(REPO_ROOT, s.id);
+    cleared.push(s.id);
+  }
+
+  return {
+    componentCount: Object.keys(byComponent).length,
+    flagged,
+    cleared,
+    byComponent,
+  };
 }
 
-function buildChangeRequestPrompt(entry) {
+function buildPushContext(stories) {
+  const byComponent = lintAll(REPO_ROOT);
+  const rows = stories.map((s) => ({
+    id: s.id,
+    title: s.title,
+    component: s.component,
+    storyExport: s.storyExport,
+    artboardName: `ADHOC / ${s.component} / ${s.storyExport}`,
+    file: s.file,
+    note: s.note || "",
+    severity: s.severity || "",
+    source: s.source || "",
+    violations: s.source === "lint" ? (byComponent[s.component] || []) : [],
+  }));
   return [
-    `You are processing an ADHOC change request from the Storybook triage panel.`,
+    `Targets:`,
     ``,
-    `Component: ${entry.component}`,
-    `Variant:   ${entry.variantSig}`,
-    `Args:      ${JSON.stringify(entry.variantArgs)}`,
-    `Request:   ${entry.description}`,
+    "```json",
+    JSON.stringify(rows, null, 2),
+    "```",
     ``,
-    `Apply the request to:`,
-    `  1. The React component in src/components/ (update CVA config or story args as needed to realise this variant).`,
-    `  2. The matching Paper artboard via the Paper MCP (load the Storybook page, locate this component, update the relevant node).`,
-    ``,
-    `Do not touch unrelated variants or components. After both edits succeed, stop.`,
-    `The ADHOC.json entry will be updated by the server when you exit — do not edit it yourself.`,
+    `The target Paper page is **"ADHOC"** (not the Storybook page). Each artboard name above`,
+    `is the exact string to use. If an artboard with that name already exists, REPLACE its`,
+    `contents; otherwise create a new one.`,
   ].join("\n");
 }
 
-function gitStatusSummary() {
-  try {
-    const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: REPO_ROOT })
-      .toString()
-      .trim();
-    const porcelain = execFileSync("git", ["status", "--porcelain"], { cwd: REPO_ROOT })
-      .toString()
-      .trim();
-    const files = porcelain ? porcelain.split("\n").filter(Boolean).map((l) => l.slice(3)) : [];
-    return { branch, clean: files.length === 0, files };
-  } catch (e) {
-    return { branch: null, clean: true, files: [], error: e.message };
-  }
+function buildPullContext(stories) {
+  const rows = stories.map((s) => ({
+    id: s.id,
+    component: s.component,
+    storyExport: s.storyExport,
+    expectedArtboardName: `ADHOC / ${s.component} / ${s.storyExport}`,
+    file: s.file,
+    note: s.note || "",
+  }));
+  return [
+    `Flagged stories (target the matching artboards on Paper's "ADHOC" page):`,
+    ``,
+    "```json",
+    JSON.stringify(rows, null, 2),
+    "```",
+    ``,
+    `If ${rows.length === 0 ? "no stories are listed, pull every artboard on the ADHOC page that you can map back to an existing story." : "an artboard does not exist on the ADHOC page, skip that story and report it as missing."}`,
+  ].join("\n");
 }
 
 server.listen(PORT, () => {
   console.log(`[sync-server] listening on http://localhost:${PORT}`);
   console.log(`[sync-server] repo: ${REPO_ROOT}`);
-  console.log(`[sync-server] prompt: ${PROMPT_PATH} (${existsSync(PROMPT_PATH) ? "ok" : "MISSING"})`);
+  console.log(`[sync-server] sync prompt : ${SYNC_PROMPT_PATH} (${existsSync(SYNC_PROMPT_PATH) ? "ok" : "MISSING"})`);
+  console.log(`[sync-server] push prompt : ${PUSH_PROMPT_PATH} (${existsSync(PUSH_PROMPT_PATH) ? "ok" : "MISSING"})`);
+  console.log(`[sync-server] pull prompt : ${PULL_PROMPT_PATH} (${existsSync(PULL_PROMPT_PATH) ? "ok" : "MISSING"})`);
   console.log(`[sync-server] timeout: ${TIMEOUT_MS / 1000}s`);
 });
