@@ -1,0 +1,22 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PaperConfig",
+  "description": "Paths into the Paper file used by the sync, push, pull, and prune flows. Change this once when you open a differently-named Paper file and everything else adapts.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["fileName", "storybookPage", "adhocPage"],
+  "properties": {
+    "fileName": {
+      "type": "string",
+      "description": "The Paper file name shown in the title bar, e.g. \"Logical ink\"."
+    },
+    "storybookPage": {
+      "type": "string",
+      "description": "The page inside that file that holds the component artboards, e.g. \"Storybook\"."
+    },
+    "adhocPage": {
+      "type": "string",
+      "description": "The page inside that file that receives flagged stories for review, e.g. \"ADHOC\"."
+    }
+  }
+}

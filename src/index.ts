@@ -10,15 +10,9 @@ export * from "./components/molecules/Stats";
 export * from "./components/molecules/AssetValue";
 export * from "./components/molecules/TabSwitch";
 export * from "./components/molecules/ChainRow";
-export * from "./components/molecules/OpacityContainer";
-export * from "./components/molecules/AssetRow";
-export * from "./components/molecules/StatColumn";
-export * from "./components/molecules/AmountInput";
-export * from "./components/molecules/PctPills";
-export * from "./components/molecules/SideBadge";
-export * from "./components/molecules/SegmentedControl";
-export * from "./components/molecules/FillProgress";
-export * from "./components/molecules/SummaryBlock";
+export * from "./components/molecules/Chip";
+export * from "./components/molecules/InputLabeled";
 
 // Organisms
-export * from "./components/organisms/NavBar";
+export * from "./components/organisms/Table";
+export * from "./components/organisms/PopupModal";

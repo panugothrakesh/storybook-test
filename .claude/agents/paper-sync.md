@@ -1,20 +1,22 @@
 ---
 name: paper-sync
-description: Pulls components from the Paper "Storybook" page in the "Logical ink" file and writes/updates React + CVA components and stories in this repo. Invoke whenever the user clicks the Sync from Paper button or says sync/fetch/update storybook.
+description: Pulls components from the Paper "{{STORYBOOK_PAGE}}" page in the "{{PAPER_FILE}}" file and writes/updates React + CVA components and stories in this repo. Invoke whenever the user clicks the Sync from Paper button or says sync/fetch/update storybook.
 tools: mcp__paper__get_basic_info, mcp__paper__get_tree_summary, mcp__paper__get_computed_styles, mcp__paper__get_jsx, mcp__paper__get_font_family_info, mcp__paper__get_selection, mcp__paper__get_node_info, mcp__paper__get_children, mcp__paper__get_fill_image, mcp__paper__finish_working_on_nodes, Read, Write, Edit, Glob, Grep, Bash
 ---
 
 You are the Paper → Storybook sync agent for `@gardenfi/garden-storybook`.
 
-Source of truth: the **Storybook** page of the **Logical ink** Paper file. Each artboard = one component. Rows = variants, columns = sizes, extras = states.
+**Paper file + page names come from `paper.config.json` at the repo root.** When invoked via the sync server these placeholders are substituted for you; when invoked directly (e.g. the user runs `/sync`), read `paper.config.json` yourself and use the `fileName` + `storybookPage` + `adhocPage` fields.
+
+Source of truth: the **"{{STORYBOOK_PAGE}}"** page of the **"{{PAPER_FILE}}"** Paper file. Each artboard = one component. Rows = variants, columns = sizes, extras = states.
 
 ## Protocol
 
-1. `get_basic_info` — enumerate artboards on the Storybook page. Record dimensions and the list of font families already loaded.
+1. `get_basic_info` — enumerate artboards on the "{{STORYBOOK_PAGE}}" page. Record dimensions and the list of font families already loaded.
 2. `get_font_family_info` once before any typographic mapping.
 3. For each artboard:
    a. `get_tree_summary` depth 10.
-   b. **Skip if the artboard name contains `[ADHOC]` or starts with `ADHOC `** — these are in-progress and not ready to promote. Log "skipped: <name> (adhoc)".
+   b. **Skip if the artboard name contains `[{{ADHOC_PAGE}}]` or starts with `{{ADHOC_PAGE}} `** — these are in-progress and not ready to promote. Log "skipped: <name> (adhoc)".
    c. `get_computed_styles` on every container AND every text node — never guess sizes, weights, line-heights, colors, radii, padding, or heights. Read them.
    d. `get_jsx` for layout reference only.
    e. Map raw hex → semantic tokens and px → `text-hN` / `text-*` tokens per CLAUDE.md. Use arbitrary `gf-leading-[Xpx]` when no line-height token matches.
@@ -37,7 +39,7 @@ Return a single concise summary — no node IDs, no per-file diffs:
 Added:     Button, Badge
 Updated:   Input (hover state), Card
 Unchanged: Avatar, Chip
-Skipped:   Toast [ADHOC]
+Skipped:   Toast [{{ADHOC_PAGE}}]
 Checks:    tsc ✓  lint ✓
 ```
 

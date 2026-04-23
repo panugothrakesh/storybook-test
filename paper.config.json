@@ -1,0 +1,6 @@
+{
+  "$schema": "./paper.config.schema.json",
+  "fileName": "Logical ink",
+  "storybookPage": "Storybook",
+  "adhocPage": "ADHOC"
+}

@@ -1,19 +1,19 @@
-You are pushing flagged Storybook stories to the **ADHOC** page in Paper so the designer can edit them.
+You are pushing flagged Storybook stories to the **"{{ADHOC_PAGE}}"** page in the "{{PAPER_FILE}}" Paper file so the designer can edit them.
 
 This is a headless run — you have no human to ask. Execute end-to-end.
 
 ## 0. Sanity checks (fail loud)
 
 - Call `mcp__paper__get_basic_info`. If the tool is missing, print `FATAL: paper MCP not attached — run \`claude mcp list\` and add paper at user scope` and exit.
-- Scan the pages listed in `get_basic_info`. If no page is named exactly `ADHOC`, print `FATAL: no "ADHOC" page in the Paper file — create one (or rename existing) then retry` and exit.
-- The push target is the `ADHOC` page, **not** the Storybook page.
+- Scan the pages listed in `get_basic_info`. If no page is named exactly `{{ADHOC_PAGE}}`, print `FATAL: no "{{ADHOC_PAGE}}" page in the "{{PAPER_FILE}}" file — create one (or rename existing) then retry` and exit.
+- The push target is the "{{ADHOC_PAGE}}" page, **not** the "{{STORYBOOK_PAGE}}" page.
 
 ## 1. Targets
 
 The target list is injected at the end of this prompt after `---`. Each entry has:
 - `id` — canonical Storybook story ID (used only for logging)
 - `component`, `storyExport` — identifies which story to render
-- `artboardName` — the exact artboard name to use on the ADHOC page
+- `artboardName` — the exact artboard name to use on the "{{ADHOC_PAGE}}" page
 - `file` — path to the story's `.stories.tsx` (read this for args)
 - `note` — human-readable reason for the flag, if any
 - `severity` — `""` | `"warn"` | `"danger"`
@@ -45,7 +45,7 @@ Absolute truth source: never guess sizes or colors from screenshots. Read the co
 For each target artboard, the content layout is **two stacked sections**:
 
 1. **Top — "Why it's here" annotation** (skip this block only if `note` is empty AND `severity` is empty).
-   - A banner at the top of the artboard so the designer immediately sees why the artboard arrived on the ADHOC page.
+   - A banner at the top of the artboard so the designer immediately sees why the artboard arrived on the "{{ADHOC_PAGE}}" page.
    - Layout: a horizontal bar with a left-aligned severity pill (`DANGER` in `#FF005C`, `WARN` in `#F59E0B`, `REVIEW` when source is `user`).
    - To its right, the `note` as a single paragraph.
    - When `source === "lint"`, render the full `violations` list below the pill: one row per violation showing `rule`, `message`, and `actual → expected`. Use 12px text, line-height 16px, `#473C75` for text, `#FFFFFF` background, 12px padding, 12px border-radius.
@@ -55,12 +55,12 @@ For each target artboard, the content layout is **two stacked sections**:
 
 For the artboard itself:
 
-1. Check whether an artboard with `artboardName` already exists on the ADHOC page (from `get_basic_info`).
+1. Check whether an artboard with `artboardName` already exists on the "{{ADHOC_PAGE}}" page (from `get_basic_info`).
 2. If it exists: overwrite its contents.
    - Use `mcp__paper__get_tree_summary` on the artboard, then `mcp__paper__delete_nodes` on its children, then `mcp__paper__write_html` with the two-section HTML from above.
 3. If it does not exist: call `mcp__paper__create_artboard` with:
    - `name: artboardName`
-   - placed on the ADHOC page
+   - placed on the "{{ADHOC_PAGE}}" page
    - width 1200, height that fits both sections (annotation ~72px + 48px padding + component content)
    Then `mcp__paper__write_html` with the two-section HTML.
 4. After writing, call `mcp__paper__finish_working_on_nodes` for that artboard.

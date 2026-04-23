@@ -23,7 +23,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, relative, resolve } from "node:path";
 
 import {
   listStories,
@@ -33,7 +33,7 @@ import {
   removeAdhocTag,
   setAdhocNote,
 } from "./adhoc-tags.mjs";
-import { lintAll, summariseViolations } from "./semantic-lint.mjs";
+import { lintAll, lintFile, listComponentFiles, summariseViolations } from "./semantic-lint.mjs";
 import { extractKeepSet, listDiskComponents, plan as planPrune, executePrune } from "./prune.mjs";
 
 const PORT = Number(process.env.SYNC_PORT || 6007);
@@ -43,7 +43,42 @@ const PUSH_PROMPT_PATH = resolve(REPO_ROOT, ".claude/adhoc-push-prompt.md");
 const PULL_PROMPT_PATH = resolve(REPO_ROOT, ".claude/adhoc-pull-prompt.md");
 const PRUNE_PROMPT_PATH = resolve(REPO_ROOT, ".claude/prune-prompt.md");
 const HISTORY_PATH = resolve(REPO_ROOT, "SYNC_HISTORY.md");
+const CONFIG_PATH = resolve(REPO_ROOT, "paper.config.json");
 const TIMEOUT_MS = Number(process.env.SYNC_TIMEOUT_MS || 15 * 60 * 1000);
+
+// ---------- Paper config (single source of truth for Paper file + page names) ----------
+
+const DEFAULT_CONFIG = { fileName: "Logical ink", storybookPage: "Storybook", adhocPage: "ADHOC" };
+
+function loadPaperConfig() {
+  if (!existsSync(CONFIG_PATH)) {
+    console.warn(`[sync-server] paper.config.json missing at ${CONFIG_PATH} — using defaults ${JSON.stringify(DEFAULT_CONFIG)}`);
+    return { ...DEFAULT_CONFIG, _source: "defaults" };
+  }
+  try {
+    const raw = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
+    const cfg = { ...DEFAULT_CONFIG, ...raw };
+    for (const k of ["fileName", "storybookPage", "adhocPage"]) {
+      if (!cfg[k] || typeof cfg[k] !== "string") {
+        console.warn(`[sync-server] paper.config.json missing "${k}" — falling back to "${DEFAULT_CONFIG[k]}"`);
+        cfg[k] = DEFAULT_CONFIG[k];
+      }
+    }
+    cfg._source = CONFIG_PATH;
+    return cfg;
+  } catch (e) {
+    console.warn(`[sync-server] paper.config.json is invalid (${e.message}) — using defaults`);
+    return { ...DEFAULT_CONFIG, _source: `invalid-fallback: ${e.message}` };
+  }
+}
+
+// Substitute {{PAPER_FILE}} / {{STORYBOOK_PAGE}} / {{ADHOC_PAGE}} in a prompt.
+function renderPrompt(template, cfg) {
+  return template
+    .replaceAll("{{PAPER_FILE}}", cfg.fileName)
+    .replaceAll("{{STORYBOOK_PAGE}}", cfg.storybookPage)
+    .replaceAll("{{ADHOC_PAGE}}", cfg.adhocPage);
+}
 
 // ---------- broadcast / state (shared across sync + push + pull) ----------
 
@@ -105,6 +140,31 @@ const extractSummary = (out) => {
   return m ? m[1].trim() : null;
 };
 
+// Parse the PULL SUMMARY block and return an array of storyIds that Claude
+// reported as "Missing" (their artboard was deleted from the ADHOC page).
+// Returns null if no PULL SUMMARY block was found.
+function extractPullSummary(text) {
+  const m = text.match(/=== PULL SUMMARY ===([\s\S]*?)=== END PULL SUMMARY ===/);
+  if (!m) return null;
+  const block = m[1];
+  const missing = [];
+  const missingLine = block.match(/^Missing:\s*(.+)$/m);
+  if (missingLine) {
+    const val = missingLine[1].trim();
+    if (val && val.toLowerCase() !== "none") {
+      for (const item of val.split(",")) {
+        const trimmed = item.trim();
+        if (!trimmed || trimmed.toLowerCase() === "none") continue;
+        // Story IDs are kebab-case with "--" separator; no spaces.
+        // Format: "storyId (reason text)" — grab the first whitespace-free token.
+        const idMatch = trimmed.match(/^(\S+)/);
+        if (idMatch) missing.push(idMatch[1]);
+      }
+    }
+  }
+  return { missing };
+}
+
 function writeHistoryEntry(entry) {
   const header = `## ${entry.when}  ·  ${entry.kind}  ·  exit ${entry.exitCode}  ·  ${entry.durationSec}s\n\n`;
   const summary = entry.summary ? `\`\`\`\n${entry.summary}\n\`\`\`\n\n` : `_(no summary block emitted — check server logs)_\n\n`;
@@ -125,12 +185,16 @@ function writeHistoryEntry(entry) {
 
 // ---------- Claude runner (shared by sync / push / pull) ----------
 
-function runClaude({ kind, promptPath, contextPrompt }) {
+function runClaude({ kind, promptPath, contextPrompt, inlinePrompt }) {
   if (state.running) return { ok: false, reason: "already-running", runKind: state.runKind };
-  if (!existsSync(promptPath)) return { ok: false, reason: `${promptPath} missing` };
+  // Accept either an inline prompt string or a prompt file path.
+  if (!inlinePrompt && !existsSync(promptPath)) return { ok: false, reason: `${promptPath} missing` };
 
-  const basePrompt = readFileSync(promptPath, "utf8");
-  const prompt = contextPrompt ? `${basePrompt}\n\n---\n\n${contextPrompt}` : basePrompt;
+  const cfg = loadPaperConfig();
+  const basePrompt = inlinePrompt ?? renderPrompt(readFileSync(promptPath, "utf8"), cfg);
+  const renderedContext = contextPrompt ? renderPrompt(contextPrompt, cfg) : "";
+  const prompt = renderedContext ? `${basePrompt}\n\n---\n\n${renderedContext}` : basePrompt;
+  broadcast({ type: "stdout", line: `▶ paper config: file="${cfg.fileName}", storybook="${cfg.storybookPage}", adhoc="${cfg.adhocPage}" (${cfg._source === CONFIG_PATH ? "paper.config.json" : cfg._source})` });
   const prevHead = gitSnapshot();
 
   state.running = true;
@@ -297,6 +361,62 @@ function runClaude({ kind, promptPath, contextPrompt }) {
       }
     }
 
+    // Post-fix lint: re-run the linter so auto-lint flags are cleared for any
+    // component where Claude resolved the violations. Works the same as the
+    // post-sync lint step but triggered by the "fix" kind.
+    if (!runFailed && kind === "fix") {
+      try {
+        const result = autoFlagFromLint();
+        if (result.cleared.length) {
+          broadcast({
+            type: "stdout",
+            line: `▶ fix: cleared ${result.cleared.length} lint flag${result.cleared.length === 1 ? "" : "s"}: ${result.cleared.join(", ")}`,
+          });
+        }
+        if (result.flagged.length) {
+          broadcast({
+            type: "stdout",
+            line: `▶ fix: ${result.flagged.length} violation${result.flagged.length === 1 ? "" : "s"} still remaining (partial fix?)`,
+          });
+        }
+        if (!result.cleared.length && !result.flagged.length) {
+          broadcast({ type: "stdout", line: `▶ fix: all violations resolved — component is clean` });
+        }
+      } catch (e) {
+        broadcast({ type: "stdout", line: `⚠ post-fix lint failed: ${e.message}` });
+      }
+    }
+
+    // Post-pull auto-unflag: if the designer deleted an artboard from the
+    // ADHOC page, Claude reports it as "Missing:" in the PULL SUMMARY.
+    // We auto-remove the `adhoc` tag so the story leaves the queue without
+    // requiring the user to click "Approve" for something that no longer exists.
+    if (!runFailed && kind === "pull") {
+      try {
+        const ps = extractPullSummary(combined);
+        if (ps && ps.missing.length) {
+          let unFlagged = 0;
+          for (const storyId of ps.missing) {
+            try {
+              removeAdhocTag(REPO_ROOT, storyId);
+              unFlagged++;
+              broadcast({ type: "stdout", line: `▶ pull: auto-unflagged "${storyId}" (artboard deleted from Paper)` });
+            } catch (e) {
+              broadcast({ type: "stdout", line: `⚠ pull: could not unflag "${storyId}": ${e.message}` });
+            }
+          }
+          if (unFlagged) {
+            broadcast({
+              type: "stdout",
+              line: `▶ pull: ${unFlagged} stor${unFlagged === 1 ? "y" : "ies"} auto-unflagged — artboard${unFlagged === 1 ? "" : "s"} no longer on Paper ADHOC page`,
+            });
+          }
+        }
+      } catch (e) {
+        broadcast({ type: "stdout", line: `⚠ pull summary parse failed: ${e.message}` });
+      }
+    }
+
     broadcast({ type: "done", kind, exitCode: code, at: state.finishedAt, changedFiles: changes.files, authFailed });
   });
 
@@ -336,6 +456,10 @@ const server = createServer((req, res) => {
   // ---------- health ----------
   if (req.url === "/api/health") {
     return sendJson(res, 200, { ok: true, running: state.running, runKind: state.runKind });
+  }
+
+  if (req.url === "/api/paper/config") {
+    return sendJson(res, 200, loadPaperConfig());
   }
 
   // ---------- paper → storybook sync ----------
@@ -403,6 +527,84 @@ const server = createServer((req, res) => {
       sendJson(res, 200, r);
     } catch (e) { sendJson(res, 500, { ok: false, error: e.message }); }
     return;
+  }
+
+  // POST /api/adhoc/lint/fix { storyId }
+  // Spawns Claude to apply mechanical fixes for semantic-lint violations
+  // directly in the component source. Unlike the ADHOC push/pull flow (which
+  // goes through Paper), this is a pure code-level operation — no design tool
+  // involvement. After Claude exits, autoFlagFromLint() re-runs and clears
+  // any stories whose component is now clean.
+  if (req.method === "POST" && req.url === "/api/adhoc/lint/fix") {
+    return readJson(req, res, (body) => {
+      const storyId = body?.storyId;
+      if (!storyId) return sendJson(res, 400, { ok: false, error: "storyId required" });
+
+      const story = findStoryById(REPO_ROOT, storyId);
+      if (!story) return sendJson(res, 404, { ok: false, error: `story not found: ${storyId}` });
+
+      // Locate the component file (e.g. src/components/organisms/PopupModal/PopupModal.tsx)
+      const componentName = story.component;
+      const allCompFiles = listComponentFiles(REPO_ROOT);
+      const compFile = allCompFiles.find(
+        (f) => basename(f, ".tsx") === componentName && basename(dirname(f)) === componentName
+      );
+      if (!compFile) {
+        return sendJson(res, 404, { ok: false, error: `component file not found for ${componentName}` });
+      }
+
+      // Get current violations — if already clean, nothing to do.
+      const violations = lintFile(REPO_ROOT, compFile);
+      if (!violations.length) {
+        return sendJson(res, 200, { ok: true, alreadyClean: true, message: "No violations — run semantic lint to clear the flag" });
+      }
+
+      const relFile = relative(REPO_ROOT, compFile);
+      const violationList = violations
+        .map((v, i) =>
+          `${i + 1}. [${v.severity.toUpperCase()}] ${v.rule} at line ${v.line}\n   ${v.message}\n   actual: ${v.actual} · expected: ${v.expected}`
+        )
+        .join("\n\n");
+
+      const inlinePrompt = `Fix semantic design-system violations in \`${relFile}\`.
+
+## Violations to fix
+
+${violationList}
+
+## Fix rules
+
+**raw-hex-with-token** — Replace raw hex with the semantic token.
+- In Tailwind className strings: \`[#HEX]\` → token name (no brackets).
+  e.g. \`gf-text-[#908AAD]\` → \`gf-text-s-text-secondary\`
+- In SVG presentation attributes (\`stroke="..."\`, \`fill="..."\`):
+  Replace with Tailwind stroke/fill utility + \`currentColor\`.
+  e.g. \`<path stroke="#908AAD">\` → \`<path className="gf-stroke-s-text-secondary" stroke="currentColor">\`
+  Or: add \`className="gf-text-TOKEN"\` on the SVG parent and use \`stroke="currentColor"\` on paths.
+- In React style objects \`{ color: "#HEX" }\`: switch to a Tailwind token class on the element.
+
+**prefer-spacing-token** — Replace arbitrary bracketed spacing with a named token.
+  e.g. \`gf-p-[16px]\` → \`gf-p-4\`
+
+**off-scale-spacing** — Round to the nearest multiple of 4px.
+
+**off-scale-font-size** — Use a typography token class (\`gf-text-text-h1\` … \`gf-text-text-h6\`).
+
+**off-scale-radius** — Use \`gf-rounded-corner-inner\` (12 px), \`gf-rounded-corner-outer\` (16 px), \`gf-rounded-corner-full\` (999 px).
+
+**off-scale-font-weight** — Use a Haffer weight: \`gf-font-[430]\`, \`gf-font-[570]\`, \`gf-font-[670]\`, \`gf-font-[790]\`.
+
+## Instructions
+
+1. Read \`${relFile}\`.
+2. Fix ONLY the violations listed above — change nothing else.
+3. Write the corrected file.
+4. Run \`yarn tsc --noEmit\`.
+5. Print a one-line summary: "Fixed: <what changed>"`;
+
+      const result = runClaude({ kind: "fix", promptPath: null, inlinePrompt });
+      sendJson(res, result.ok ? 202 : 409, { ...result, component: componentName, count: violations.length });
+    });
   }
 
   if (req.method === "POST" && req.url === "/api/adhoc/flag") {

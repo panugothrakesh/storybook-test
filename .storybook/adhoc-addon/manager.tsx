@@ -169,6 +169,8 @@ function AdhocPanel() {
   );
 
   const adhoc = useMemo(() => stories.filter((s) => s.isAdhoc), [stories]);
+  // User-flagged stories only (lint flags are code issues, not design issues)
+  const designFlagged = useMemo(() => adhoc.filter((s) => s.source !== "lint"), [adhoc]);
   const verifiedCount = stories.length - adhoc.length;
 
   const run = async (label: string, fn: () => Promise<void>) => {
@@ -218,6 +220,23 @@ function AdhocPanel() {
         body: JSON.stringify(storyIds ? { storyIds } : {}),
       });
       notify(r.ok ? "Pulling from Paper ADHOC page" : "Could not pull", r.ok ? `${r.count} artboard${r.count === 1 ? "" : "s"}` : r.reason || "");
+    });
+
+  const fixInCode = (storyId: string) =>
+    run(`fix:${storyId}`, async () => {
+      const r = await api<{ ok: boolean; alreadyClean?: boolean; message?: string; reason?: string; count?: number; component?: string }>(
+        "/api/adhoc/lint/fix",
+        { method: "POST", body: JSON.stringify({ storyId }) }
+      );
+      if (r.alreadyClean) {
+        notify("Already clean", r.message || "No violations found", "check");
+        refresh();
+      } else {
+        notify(
+          r.ok ? `Fixing ${r.component ?? ""}…` : "Could not fix",
+          r.ok ? `${r.count} violation${(r.count ?? 0) === 1 ? "" : "s"} — Claude is applying the fix` : r.reason || ""
+        );
+      }
     });
 
   const commitAll = () =>
@@ -320,17 +339,19 @@ function AdhocPanel() {
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
           <Button
             variant="solid"
-            disabled={adhoc.length === 0 || !serverUp || busy?.startsWith("push:")}
-            onClick={() => push(null)}
+            disabled={designFlagged.length === 0 || !serverUp || busy?.startsWith("push:")}
+            onClick={() => push(designFlagged.map((s) => s.id))}
+            title={designFlagged.length === 0 ? "No design-flagged stories to push (lint flags stay in code)" : undefined}
           >
-            {busy === "push:all" ? "Pushing…" : `Push all → Paper ADHOC page`}
+            {busy?.startsWith("push:") ? "Pushing…" : `Push ${designFlagged.length} design → Paper`}
           </Button>
           <Button
             variant="outline"
-            disabled={!serverUp || busy?.startsWith("pull:")}
-            onClick={() => pull(null)}
+            disabled={designFlagged.length === 0 || !serverUp || busy?.startsWith("pull:")}
+            onClick={() => pull(designFlagged.map((s) => s.id))}
+            title={designFlagged.length === 0 ? "No design-flagged stories to pull" : undefined}
           >
-            {busy === "pull:all" ? "Pulling…" : `Pull all ← Paper ADHOC page`}
+            {busy?.startsWith("pull:") ? "Pulling…" : `Pull ${designFlagged.length} ← Paper`}
           </Button>
           <Button
             variant="outline"
@@ -432,31 +453,51 @@ function AdhocPanel() {
                           </div>
                         ))}
                       </div>
-                      <div style={{ fontSize: 10, color: theme.textMutedColor, marginTop: 8, paddingTop: 6, borderTop: `1px solid ${theme.appBorderColor}` }}>
-                        Fix in <code>{s.file.replace(".stories.tsx", ".tsx")}</code>, then click <strong>Run semantic lint</strong> to clear automatically.
+                      <div style={{
+                        display: "flex", alignItems: "center", gap: 10,
+                        marginTop: 10, paddingTop: 8, borderTop: `1px solid ${theme.appBorderColor}`,
+                      }}>
+                        <span style={{ fontSize: 10, color: theme.textMutedColor, flex: 1 }}>
+                          This is a code-level issue — use <strong>Fix in code</strong> to apply the fix automatically,
+                          or edit <code>{s.file.replace(".stories.tsx", ".tsx")}</code> manually.
+                          Clears automatically after fix.
+                        </span>
+                        <Button
+                          variant="solid"
+                          disabled={!serverUp || busy === `fix:${s.id}`}
+                          onClick={() => fixInCode(s.id)}
+                        >
+                          {busy === `fix:${s.id}` ? "Starting…" : "Fix in code"}
+                        </Button>
                       </div>
                     </div>
                   )}
-                  <textarea
-                    rows={2}
-                    style={{ ...input, resize: "vertical" }}
-                    placeholder="Note (parameters.adhoc.note) — describe what changed or what to change"
-                    value={draft}
-                    onChange={(e) => setNoteDrafts((d) => ({ ...d, [s.id]: e.target.value }))}
-                  />
+                  {!isLint && (
+                    <textarea
+                      rows={2}
+                      style={{ ...input, resize: "vertical" }}
+                      placeholder="Note (parameters.adhoc.note) — describe what changed or what to change"
+                      value={draft}
+                      onChange={(e) => setNoteDrafts((d) => ({ ...d, [s.id]: e.target.value }))}
+                    />
+                  )}
                   <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
                     <Button variant="solid" disabled={busy === `unflag:${s.id}`} onClick={() => unflag(s.id)}>
-                      {busy === `unflag:${s.id}` ? "Approving…" : "Approve (unflag)"}
+                      {busy === `unflag:${s.id}` ? "Approving…" : isLint ? "Dismiss flag" : "Approve (unflag)"}
                     </Button>
-                    <Button variant="outline" disabled={!noteChanged || busy === `note:${s.id}`} onClick={() => saveNote(s.id)}>
-                      {busy === `note:${s.id}` ? "Saving…" : "Save note"}
-                    </Button>
-                    <Button variant="outline" disabled={busy?.startsWith("push:")} onClick={() => push([s.id])}>
-                      Push to Paper
-                    </Button>
-                    <Button variant="outline" disabled={busy?.startsWith("pull:")} onClick={() => pull([s.id])}>
-                      Pull from Paper
-                    </Button>
+                    {!isLint && (
+                      <>
+                        <Button variant="outline" disabled={!noteChanged || busy === `note:${s.id}`} onClick={() => saveNote(s.id)}>
+                          {busy === `note:${s.id}` ? "Saving…" : "Save note"}
+                        </Button>
+                        <Button variant="outline" disabled={busy?.startsWith("push:")} onClick={() => push([s.id])}>
+                          Push to Paper
+                        </Button>
+                        <Button variant="outline" disabled={busy?.startsWith("pull:")} onClick={() => pull([s.id])}>
+                          Pull from Paper
+                        </Button>
+                      </>
+                    )}
                     <Button variant="outline" onClick={() => goto(s)}>Open story</Button>
                   </div>
                 </div>

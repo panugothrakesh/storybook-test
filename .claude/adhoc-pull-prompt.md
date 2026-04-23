@@ -1,19 +1,19 @@
-You are pulling designer edits from the **ADHOC** page in Paper back into Storybook stories.
+You are pulling designer edits from the **"{{ADHOC_PAGE}}"** page in the "{{PAPER_FILE}}" Paper file back into Storybook stories.
 
 This is a headless run — execute end-to-end.
 
 ## 0. Sanity checks (fail loud)
 
 - Call `mcp__paper__get_basic_info`. If paper MCP is missing, print `FATAL: paper MCP not attached` and exit.
-- If there is no page named exactly `ADHOC`, print `FATAL: no "ADHOC" page in the Paper file` and exit.
+- If there is no page named exactly `{{ADHOC_PAGE}}`, print `FATAL: no "{{ADHOC_PAGE}}" page in the "{{PAPER_FILE}}" file` and exit.
 
 ## 1. Targets
 
-The target list is injected at the end of this prompt after `---`. Each entry is a story that is *expected* to have a matching artboard on the ADHOC page (matched on name `expectedArtboardName`). If the list is empty, process every artboard on the ADHOC page that you can map back to an existing story.
+The target list is injected at the end of this prompt after `---`. Each entry is a story that is *expected* to have a matching artboard on the "{{ADHOC_PAGE}}" page (matched on name `expectedArtboardName`). If the list is empty, process every artboard on the "{{ADHOC_PAGE}}" page that you can map back to an existing story.
 
-## 2. Per-artboard extraction (ADHOC page only)
+## 2. Per-artboard extraction ("{{ADHOC_PAGE}}" page only)
 
-For each matched artboard on the ADHOC page:
+For each matched artboard on the "{{ADHOC_PAGE}}" page:
 
 1. `mcp__paper__get_tree_summary` depth 10.
 2. `mcp__paper__get_computed_styles` on every container and text node. Record: width, height, minWidth, paddingLeft/Right/Top/Bottom, borderRadius, backgroundColor, color, fontFamily, fontSize, fontWeight, lineHeight, letterSpacing, opacity.
@@ -52,7 +52,7 @@ Print this exact block at the end, nothing after:
 === PULL SUMMARY ===
 Updated:   <comma-separated "storyId (what changed)" or "none">
 Unchanged: <comma-separated storyIds or "none">
-Missing:   <comma-separated "storyId (no artboard on ADHOC page)" or "none">
+Missing:   <comma-separated "storyId (no artboard on "{{ADHOC_PAGE}}" page)" or "none">
 Errors:    <comma-separated "storyId (error)" or "none">
 Checks:    tsc <✓|✗>  lint <✓|✗>
 === END PULL SUMMARY ===

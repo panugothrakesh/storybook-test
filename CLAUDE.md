@@ -81,7 +81,19 @@ The panel surfaces this as an actionable error instead of a stack trace. Prune a
 
 ## Paper → Storybook Sync Protocol
 
-This repo syncs components from the **Paper** design tool via MCP. The source of truth is the **"Storybook" page** in the **"Logical ink"** Paper file.
+This repo syncs components from the **Paper** design tool via MCP. The source of truth is the page + file declared in [paper.config.json](paper.config.json) — defaults `"Storybook"` page in the `"Logical ink"` file.
+
+### paper.config.json
+
+```json
+{
+  "fileName": "Logical ink",
+  "storybookPage": "Storybook",
+  "adhocPage": "ADHOC"
+}
+```
+
+Change these three values when installing on a new machine that uses a differently-named Paper file. Every sync/push/pull/prune prompt templates `{{PAPER_FILE}}`, `{{STORYBOOK_PAGE}}`, `{{ADHOC_PAGE}}` from this file before sending to Claude — no other edits needed.
 
 ### When to sync
 

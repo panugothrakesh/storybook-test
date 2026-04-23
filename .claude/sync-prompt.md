@@ -1,19 +1,19 @@
-You are syncing the Paper design file into this repo. This is a headless run — you have no human to ask questions. Execute the protocol below end-to-end. Do not stop halfway.
+You are syncing the "{{PAPER_FILE}}" Paper design file into this repo. This is a headless run — you have no human to ask questions. Execute the protocol below end-to-end. Do not stop halfway.
 
 ## 0. Sanity checks (fail loud if any fails)
 
 - Run `/mcp` equivalent: call `mcp__paper__get_basic_info`. If the tool is not available, print `FATAL: paper MCP not attached — run \`claude mcp list\` and add paper at user scope` and exit.
-- If `get_basic_info` returns zero artboards, print `FATAL: paper open but no Storybook page found — confirm Logical ink file is open and the Storybook page is selected` and exit.
+- If `get_basic_info` returns zero artboards, print `FATAL: paper open but no "{{STORYBOOK_PAGE}}" page found — confirm the "{{PAPER_FILE}}" file is open and the "{{STORYBOOK_PAGE}}" page is selected` and exit.
 
 ## 1. Enumerate
 
-Call `mcp__paper__get_basic_info`. Record: list of artboards on the Storybook page, their names and dimensions, the font families loaded.
+Call `mcp__paper__get_basic_info`. Record: list of artboards on the "{{STORYBOOK_PAGE}}" page, their names and dimensions, the font families loaded.
 
 Call `mcp__paper__get_font_family_info` once.
 
 ## 2. Per-artboard extraction
 
-For every artboard whose name does NOT contain `[ADHOC]` and does NOT start with `ADHOC `:
+For every artboard whose name does NOT contain `[{{ADHOC_PAGE}}]` and does NOT start with `{{ADHOC_PAGE}} `:
 
 1. `mcp__paper__get_tree_summary` depth 10.
 2. `mcp__paper__get_computed_styles` on every container and every text node in that tree. Record: `width`, `height`, `minWidth`, `paddingLeft`, `paddingRight`, `paddingTop`, `paddingBottom`, `borderRadius`, `backgroundColor`, `color`, `fontFamily`, `fontSize`, `fontWeight`, `lineHeight`, `letterSpacing`, `opacity`.
@@ -54,7 +54,7 @@ If different, write the new file and report `updated: <Name>` plus the one-line 
 
 ## 6. Emit the KEEP SET (the server does the pruning)
 
-**You do not delete anything.** The sync server prunes `src/components/` deterministically after you exit. Your job here is to emit the authoritative list of components that Paper's Storybook page implies.
+**You do not delete anything.** The sync server prunes `src/components/` deterministically after you exit. Your job here is to emit the authoritative list of components that Paper's "{{STORYBOOK_PAGE}}" page implies.
 
 Naming model:
 - One artboard like **Atoms - Buttons** or **Molecules - Input Fields** maps to ONE component (`Button`, `InputField`).
@@ -89,7 +89,7 @@ Print exactly this block at the very end, nothing after:
 Added:     <comma-separated names or "none">
 Updated:   <comma-separated "Name (reason)" or "none">
 Unchanged: <comma-separated names or "none">
-Skipped:   <comma-separated "Name [ADHOC]" or "none">
+Skipped:   <comma-separated "Name [{{ADHOC_PAGE}}]" or "none">
 Pruned:    <comma-separated names or "none">
 Uncertain: <comma-separated names or "none">
 Checks:    tsc <✓|✗>  lint <✓|✗>
